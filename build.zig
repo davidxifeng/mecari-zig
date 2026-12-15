@@ -12,6 +12,19 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "mecari", .module = lib }},
     }) });
     b.installArtifact(exe);
+
+    const web = b.createModule(.{
+        .root_source_file = b.path("web/server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "mecari", .module = lib }},
+    });
+    const server = b.addExecutable(.{ .name = "mecari-web", .root_module = web });
+    b.installArtifact(server);
+    const serve = b.addRunArtifact(server);
+    serve.addPassthruArgs();
+    b.step("web", "Serve the local web UI and JSON API").dependOn(&serve.step);
+
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Analyze Japanese text").dependOn(&run.step);
@@ -22,5 +35,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "mecari", .module = lib }},
     }) });
-    b.step("integration", "Test the public API with released models").dependOn(&b.addRunArtifact(integration).step);
+    const checks = b.step("integration", "Test the public API and HTTP server with released models");
+    checks.dependOn(&b.addRunArtifact(integration).step);
+    checks.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = web })).step);
 }

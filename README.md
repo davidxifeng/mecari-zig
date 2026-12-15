@@ -34,6 +34,32 @@ EOS
 | `prons`、`prons_pitch` | とーきょー | 口语发音、语音合成前处理 |
 | `tenji` | とーきょー | 盲文转换前的假名读音 |
 
+## Web 演示与 HTTP API
+
+准备好上面的五个模型后，在仓库根目录启动服务，打开 [http://127.0.0.1:8080/](http://127.0.0.1:8080/)。
+
+```sh
+zig build web -Doptimize=ReleaseSafe
+# 也可以直接运行 zig build 安装的二进制，依次指定端口和模型目录
+zig-out/bin/mecari-web 9000 ./models
+```
+
+页面默认分析「明日は東京に行きます。」。示例库提供 24 句话，可按分类筛选。点击例句会立即分析，点击词元可查看片段、类别、音拍和字节范围。在「模型对比」中可同时查看五种输出。「API 文档」会根据当前输入和模型生成 cURL、Zig 和命令行示例。
+
+网页资源嵌入可执行文件。服务只监听本机回环地址，启动时加载全部模型。浏览器将输入发送给同源 Zig 服务，推理无需 WebAssembly。音调图根据短语起点和下降位置画出高低音示意，无法表示实际语音的基频曲线。
+
+```sh
+curl http://127.0.0.1:8080/api/models
+curl http://127.0.0.1:8080/api/analyze \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"東京都に行きます。","model":"readings_pitch"}'
+```
+
+- `GET /api/models` 返回模型列表和输入长度上限。每个模型包含 `id`、`output` 和 `has_pitch`。
+- `POST /api/analyze` 接收 JSON 对象。`text` 为必填字符串，最多 500 个 Unicode 码点，整个请求体上限为 16 KiB。`model` 可选，默认为 `readings_pitch`，可用值见模型列表。
+- 响应包含 `model`、`output`、`has_pitch`、`normalized` 和 `tokens`。词元及片段与下方 Zig API 一致，片段额外包含 `moras` 音拍数组。没有音调时 `accent` 为 `null`。
+- 错误以 `{"error":"错误名"}` 返回。请求参数错误为 400，超过长度限制为 413，媒体类型错误为 415，分析错误为 422，缺少 ICU 为 503。
+
 ## Zig API
 
 包导出模块 `mecari`。添加包依赖后，在调用方的 `build.zig` 里用 `exe.root_module.addImport("mecari", b.dependency("mecari", .{ .target = target, .optimize = optimize }).module("mecari"))` 导入。
@@ -72,7 +98,7 @@ std.debug.print("{s}\n", .{saved.value.normalized});
 
 ## 推理范围
 
-对应 [Mecari 8c688b8](https://github.com/google/mecari/tree/8c688b865ea15adec1c7d8a7454d5dee6aa8ea95) 的 `NormalizeAndRewrite`、普通文本 `Analyze` 和音高模型的 `PredictAccents`。支持上述五个模型使用的 MJL0 和 MJLL 格式，节点特征版本为 3，音高特征版本为 2。人工标注约束、训练、语料工具和 Web 演示不在本库范围内。
+对应 [Mecari 8c688b8](https://github.com/google/mecari/tree/8c688b865ea15adec1c7d8a7454d5dee6aa8ea95) 的 `NormalizeAndRewrite`、普通文本 `Analyze` 和音高模型的 `PredictAccents`。支持上述五个模型使用的 MJL0 和 MJLL 格式，节点特征版本为 3，音高特征版本为 2。人工标注约束、训练和语料工具不在本库范围内。Web 演示使用公开的推理结果，未提供上游演示中的候选词图和音调解码格。
 
 | 上游模块 | Zig 源码 |
 | --- | --- |

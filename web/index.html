@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f8f7f3" />
+    <title>Mecari · 日语读音与音调分析</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href="/"><img src="/logo.svg" width="36" height="36" alt="" />Mecari</a>
+        <nav aria-label="相关资源">
+          <span id="status" role="status">连接中</span>
+          <button id="api" type="button"><i data-icon="code"></i>API 文档</button>
+          <a
+            href="https://github.com/davidxifeng/mecari-zig"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="GitHub 仓库"
+            ><i data-icon="github"></i><span>GitHub</span><i data-icon="external"></i
+          ></a>
+        </nav>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="intro">
+        <img src="/fuji.svg" alt="" />
+        <h1>日语读音与音调分析</h1>
+        <p>输入日语文本或选择示例，查看分词、假名读音与音调变化。</p>
+      </div>
+      <div class="workspace">
+        <div class="work">
+          <form id="editor" class="panel">
+            <div class="line">
+              <h2><label for="text">输入文本</label></h2>
+              <button type="button" class="quiet" id="clear"><i data-icon="trash"></i>清空</button>
+            </div>
+            <div class="field">
+              <textarea
+                id="text"
+                lang="ja"
+                placeholder="ここに日本語を入力してください…"
+                spellcheck="false"
+                rows="2"
+                required
+              >
+明日は東京に行きます。</textarea>
+              <span id="count">11 / 500</span>
+            </div>
+            <div class="controls">
+              <label class="picker model">
+                <i data-icon="layers"></i>
+                <select id="model" aria-label="分析模型">
+                  <option value="readings_pitch">假名读音 + 音调</option>
+                </select>
+                <i data-icon="down"></i>
+              </label>
+              <button class="quiet mobile-examples" id="browse" type="button">
+                <i data-icon="book"></i>示例
+              </button>
+              <span id="shortcut"></span>
+              <button class="primary" id="run"><i data-icon="play"></i>开始分析</button>
+            </div>
+          </form>
+          <section class="panel output" aria-label="分析结果">
+            <div class="output-bar">
+              <div class="tabs" id="views" aria-label="结果视图">
+                <button data-view="reading" aria-pressed="true"><i data-icon="wave"></i>读音与音调</button>
+                <button data-view="tokens"><i data-icon="table"></i>分词详情</button>
+                <button data-view="compare"><i data-icon="compare"></i>模型对比</button>
+                <button data-view="json"><i data-icon="braces"></i>JSON</button>
+              </div>
+              <button id="copy" class="quiet" title="复制当前结果" aria-label="复制当前结果">
+                <i data-icon="copy"></i><span>复制</span>
+              </button>
+            </div>
+            <div id="notice" role="status" hidden></div>
+            <div id="result" aria-busy="true"></div>
+          </section>
+        </div>
+        <aside class="panel" id="library">
+          <div class="line">
+            <h2><i data-icon="book"></i>示例库</h2>
+            <label class="picker filter">
+              <select id="category" aria-label="示例分类">
+                <option value="">全部分类</option>
+              </select>
+              <i data-icon="down"></i>
+            </label>
+          </div>
+          <div id="examples"></div>
+          <div class="pagination">
+            <button id="prev" aria-label="上一页示例"><i data-icon="left"></i></button>
+            <div id="pages"></div>
+            <button id="next" aria-label="下一页示例"><i data-icon="right"></i></button>
+          </div>
+        </aside>
+      </div>
+      <footer>
+        <span>Powered by <a href="https://github.com/davidxifeng/mecari-zig">Mecari Zig</a></span>
+        <a href="https://google.github.io/mecari/" target="_blank" rel="noopener noreferrer"
+          >原版演示<i data-icon="external"></i
+        ></a>
+      </footer>
+    </main>
+    <dialog id="docs" aria-labelledby="doc-title">
+      <div class="line">
+        <h2 id="doc-title">API 文档</h2>
+        <button class="quiet" id="close" aria-label="关闭文档"><i data-icon="close"></i></button>
+      </div>
+      <div id="methods" class="tabs" aria-label="调用方式">
+        <button data-method="http" aria-pressed="true">HTTP API</button>
+        <button data-method="zig">Zig</button>
+        <button data-method="cli">命令行</button>
+      </div>
+      <div id="http">
+        <p>浏览器将文本发送到当前站点的 Zig 服务。服务使用本地模型，返回 UTF-8 JSON。</p>
+        <h3>获取模型</h3>
+        <code>GET /api/models</code>
+        <p>返回可用模型、输出类型、音调支持情况与输入长度上限。</p>
+        <div id="model-doc"></div>
+        <h3>分析文本</h3>
+        <code>POST /api/analyze</code>
+        <p>
+          请求体为 JSON。<code>text</code> 为必填字符串，<code>model</code> 默认为
+          <code>readings_pitch</code>。当前输入对应的请求如下。
+        </p>
+        <div class="line">
+          <b>cURL</b><button id="copy-request" class="quiet"><i data-icon="copy"></i>复制请求</button>
+        </div>
+        <pre id="request"></pre>
+        <h3>响应字段</h3>
+        <p>
+          <code>normalized</code> 是规范化后的文本。<code>tokens</code>
+          包含词元表记、读音、类别和片段。<code>start</code>、<code>end</code> 是规范化文本中的 UTF-8
+          字节偏移，区间左闭右开。
+        </p>
+        <p>
+          <code>parts</code> 包含片段表记、读音与音拍 <code>moras</code>。有音调时，<code
+            >accent.phrase_start</code
+          >
+          表示新短语，<code>downstep</code> 表示在片段的第几个音拍后下降，0 表示本片段无下降。
+        </p>
+        <p>
+          错误响应为 <code>{"error":"错误名"}</code>。参数错误返回 400，请求过长返回 413，类型错误返回
+          415，无法分析返回 422。
+        </p>
+        <div class="line">
+          <b>当前分析响应</b><button id="copy-json" class="quiet"><i data-icon="copy"></i>复制 JSON</button>
+        </div>
+        <pre id="response"></pre>
+      </div>
+      <div id="native" hidden>
+        <p id="method-info"></p>
+        <div class="line">
+          <b id="method-name"></b><button id="copy-code" class="quiet"><i data-icon="copy"></i>复制代码</button>
+        </div>
+        <pre id="snippet"></pre>
+        <p id="method-foot"></p>
+      </div>
+    </dialog>
+    <div role="status" id="toast" hidden></div>
+  </body>
+</html>

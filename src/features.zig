@@ -34,8 +34,7 @@ const Adder = struct {
         f.sum += weight * f.index.weight(f.key[0..len]);
     }
     fn foreign(f: *Adder, n: *const Node, url: Bytes) void {
-        const kind = n.foreign_type;
-        if (kind.len == 0) return;
+        const kind = @tagName(n.foreign_type orelse return);
         f.add(1, &.{kind});
         if (url.len > 0) f.add(0.5, &.{ kind, ":", url });
         var count = [_]usize{ 0, 0 };
@@ -101,16 +100,17 @@ const Adder = struct {
 
 // JapaneseFeatureExtractor::GetSemioticTypeString gives a single digit a
 // special feature name. Its node and API classification remain INTEGER.
-fn featureKind(n: *const Node) Bytes {
-    if (n.end == n.start + 1 and std.mem.eql(u8, n.kind, "INTEGER") and
+fn featureKind(n: *const Node) ?Bytes {
+    const kind = n.kind orelse return null;
+    if (n.end == n.start + 1 and kind == .INTEGER and
         @import("numbers.zig").digitValue(jp.first(n.surface)) != null)
         return "INTEGER_OR_DIGIT";
-    return n.kind;
+    return @tagName(kind);
 }
 
 pub fn score(l: *lat.Lattice, n: *Node) !f32 {
     const t = l.text;
-    const kind = featureKind(n);
+    const feature_kind = featureKind(n);
 
     const needed = t.bytes.len + n.spaced.len + 128;
     try l.scratch.resize(l.a, needed);
@@ -123,7 +123,7 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
     f.add(1, &.{ "WL:", try std.fmt.bufPrint(&buf, "{d}", .{len}) });
     f.add(@sqrt(size), &.{"SQL"});
     f.add(size * 0.5, &.{"LL"});
-    if (n.parts.len == 1 or kind.len == 0) {
+    if (n.parts.len == 1 or n.kind == null) {
         f.add(1, &.{ "R:", n.spaced });
         f.add(1, &.{ "WR:", n.surface, "/", n.spaced });
         const plen = @as(f64, @floatFromInt(n.spaced.len)) / 3;
@@ -146,7 +146,7 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
     }
     const url_kind = l.pos[n.start].url;
     const url = if (url_kind == .NONE) "" else @tagName(url_kind);
-    if (kind.len != 0) {
+    if (feature_kind) |kind| {
         const id = try std.mem.concat(l.a, u8, &.{ n.surface, "+", kind });
         f.context(l, n, kind);
         f.context(l, n, id);
@@ -163,7 +163,7 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
     } else f.context(l, n, n.surface);
 
     if (n.spaced.len > 0 and url.len > 0) f.add(0.5, &.{ n.surface, "/", n.spaced, ":", url });
-    if (kind.len != 0) {
+    if (feature_kind) |kind| {
         f.add(1, &.{ "S:", kind });
         if (url.len != 0) f.add(0.5, &.{ kind, ":", url });
         f.salient(l, n, kind);
@@ -185,7 +185,7 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
         if (next.len > 0) f.add(1, &.{ "CNT_S_SUF_SP+R1:", n.surface, "/", n.pron, "+", next });
         var longest: ?*Node = null;
         for (l.predecessors(n)) |p| {
-            if (std.mem.eql(u8, p.kind, "INTEGER") and (longest == null or p.begin < longest.?.begin)) longest = p;
+            if (p.kind == .INTEGER and (longest == null or p.begin < longest.?.begin)) longest = p;
         }
         if (longest) |num| {
             const before = t.slice(num.begin -| 1, num.begin);
@@ -196,13 +196,13 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
             }
         }
     }
-    const identity = if (kind.len != 0) kind else try std.mem.concat(l.a, u8, &.{ n.surface, "/", n.pron });
+    const identity = feature_kind orelse try std.mem.concat(l.a, u8, &.{ n.surface, "/", n.pron });
     inline for (.{ true, false }) |left| {
         const adjacent = if (left) l.predecessors(n) else l.pos[n.end].starts.items;
         var min: ?*Node = null;
         var max: ?*Node = null;
         for (adjacent) |other| {
-            if (other.kind.len == 0) continue;
+            if (other.kind == null) continue;
             if (!left and !lat.Lattice.connected(n, other)) continue;
             const length = other.end - other.begin;
             if (min == null or length < min.?.end - min.?.begin) min = other;
@@ -211,8 +211,8 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
         if (min) |short| {
             const long = max.?;
             const key = if (left) ":LS_" else ":RS_";
-            f.add(1, &.{ identity, key, "MIN:", featureKind(short) });
-            f.add(0.5, &.{ identity, key, "MAX:", featureKind(long) });
+            f.add(1, &.{ identity, key, "MIN:", featureKind(short).? });
+            f.add(0.5, &.{ identity, key, "MAX:", featureKind(long).? });
             inline for (.{ short, long }, 0..) |other, j| {
                 const cp = if (left) t.slice(other.begin -| 1, other.begin) else t.slice(other.end, @min(other.end + 1, t.cp.len));
                 f.add(if (j == 0) 1 else 0.5, &.{ identity, key, if (j == 0) "MIN" else "MAX", if (left) "-1:" else "+1:", cp });
@@ -227,7 +227,7 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
         if (nearest) |i| {
             const distance = if (left) n.begin - i else i - n.end + 1;
             if (distance <= 20) {
-                if (kind.len != 0 or punct or distance != 1) f.add(1, &.{ side, "_LETTER:", t.slice(i, i + 1), "/", identity });
+                if (n.kind != null or punct or distance != 1) f.add(1, &.{ side, "_LETTER:", t.slice(i, i + 1), "/", identity });
                 f.add(1, &.{ side, "_LETTER_CATEGORY:", t.cats[i..][0..1], "/", identity });
             }
         }

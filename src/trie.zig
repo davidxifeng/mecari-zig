@@ -75,9 +75,9 @@ pub const Trie = struct {
         if (n == 0 or n > std.math.maxInt(u32) or links.len != n or terminal.ones > n or louds.ones != n) return invalid;
         if (louds.len < 2 * n + 1 or (terminal.len != 0 and terminal.len < n)) return invalid;
         return .{
-            .louds = try Bitmap.init(a, louds.data, louds.len, n, true, true),
-            .links = try Bitmap.init(a, links.data, links.len, links.ones, false, false),
-            .terminal = try Bitmap.init(a, terminal.data, terminal.len, terminal.ones, false, true),
+            .louds = try Bitmap.init(a, louds.data, louds.len, n, .both),
+            .links = try Bitmap.init(a, links.data, links.len, links.ones, .none),
+            .terminal = try Bitmap.init(a, terminal.data, terminal.len, terminal.ones, .ones),
             .count = terminal.ones,
             .base = base,
             .extras = extras,
@@ -88,7 +88,7 @@ pub const Trie = struct {
         };
     }
     fn parent(self: *const Trie, i: usize) usize {
-        const p = self.louds.select(true, i) -| i -| 1;
+        const p = self.louds.select(.one, i) -| i -| 1;
         return if (p < i) p else 0;
     }
     fn labelAt(self: *const Trie, i: usize) usize {
@@ -98,15 +98,16 @@ pub const Trie = struct {
         return 256 + (@as(usize, extra) << 8) + b;
     }
     const Out = struct {
-        match: ?Bytes = null,
-        buf: []u8 = &.{},
+        dest: union(enum) { match: Bytes, write: []u8 },
         len: usize = 0,
+
         fn push(out: *Out, b: u8) bool {
-            if (out.match) |s| {
-                if (out.len >= s.len or s[out.len] != b) return false;
-            } else {
-                if (out.len >= out.buf.len) return false;
-                out.buf[out.len] = b;
+            switch (out.dest) {
+                .match => |s| if (out.len >= s.len or s[out.len] != b) return false,
+                .write => |buf| {
+                    if (out.len >= buf.len) return false;
+                    buf[out.len] = b;
+                },
             }
             out.len += 1;
             return true;
@@ -132,9 +133,9 @@ pub const Trie = struct {
     }
     pub fn reverse(self: *const Trie, id: usize, buf: []u8) !Bytes {
         if (id >= self.count) return invalid;
-        var i = self.terminal.select(true, id);
+        var i = self.terminal.select(.one, id);
         if (i >= self.base.len) return invalid;
-        var out = Out{ .buf = buf };
+        var out = Out{ .dest = .{ .write = buf } };
         while (i != 0) {
             const p = out.len;
             if (!self.emit(self.labelAt(i), &out)) return error.PronunciationTooLong;
@@ -153,12 +154,12 @@ pub const Trie = struct {
         pub fn next(it: *Iterator) ?Match {
             const t = it.trie;
             while (it.pos < it.text.len) {
-                const begin = t.louds.select(false, it.node);
+                const begin = t.louds.select(.zero, it.node);
                 const first = begin - it.node;
                 const last = first + t.louds.runOfOnes(begin + 1);
                 if (first <= it.node or last > t.base.len) return null;
                 for (first..last) |i| {
-                    var out = Out{ .match = it.text[it.pos..] };
+                    var out = Out{ .dest = .{ .match = it.text[it.pos..] } };
                     if (!t.emit(t.labelAt(i), &out) or out.len == 0) continue;
                     it.pos += out.len;
                     it.node = i;

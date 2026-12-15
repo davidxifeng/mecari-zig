@@ -40,21 +40,21 @@ test "rank, select and run lengths across sparse and dense word boundaries" {
         const len = data.len * 8 - 3;
         var ones: usize = 0;
         for (0..len) |i| ones += @intFromBool(bin.bit(&data, i));
-        const bm = try Bitmap.init(arena.allocator(), &data, len, ones, true, true);
+        const bm = try Bitmap.init(arena.allocator(), &data, len, ones, .both);
         var count: usize = 0;
         var run: usize = 0;
         for (0..len) |i| {
             try testing.expectEqual(count, bm.rank(i));
             if (bin.bit(&data, i)) {
-                try testing.expectEqual(i, bm.select(true, count));
+                try testing.expectEqual(i, bm.select(.one, count));
                 count += 1;
-            } else try testing.expectEqual(i, bm.select(false, i - count));
+            } else try testing.expectEqual(i, bm.select(.zero, i - count));
             const j = len - 1 - i;
             run = if (bin.bit(&data, j)) run + 1 else 0;
             try testing.expectEqual(run, bm.runOfOnes(j));
         }
     }
-    try testing.expectError(error.InvalidModel, Bitmap.init(arena.allocator(), "\x00", 8, 3, true, true));
+    try testing.expectError(error.InvalidModel, Bitmap.init(arena.allocator(), "\x00", 8, 3, .both));
 }
 
 test "Elias-Fano offsets and malformed streams" {

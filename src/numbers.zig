@@ -1,10 +1,11 @@
 // Copyright 2026 Google LLC. Adapted from the Mecari semiotic populators.
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
-const Lattice = @import("lattice.zig").Lattice;
+const lat = @import("lattice.zig");
+const Lattice = lat.Lattice;
 const Bytes = []const u8;
 const jp = @import("text.zig");
-const Part = @import("lattice.zig").Part;
+const Part = lat.Part;
 const Parts = std.ArrayList(Part);
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
@@ -22,7 +23,7 @@ const numeric = @import("numeric_spans.zig");
 pub const digitValue = numeric.digitValue;
 pub const Span = numeric.Span;
 
-const Output = @import("root.zig").Output;
+const Output = @import("model.zig").Output;
 const Factor = struct { Bytes, Bytes, u8, Bytes };
 fn factorPart(f: Factor, reading: bool) Part {
     return part(if (reading) f[1] else f[0], f[3], f[2]);
@@ -141,7 +142,7 @@ pub fn cardinal(a: Allocator, digits: Bytes, output: Output) !Parts {
     return b;
 }
 
-fn alternatives(l: *Lattice, i: usize, end: usize, parts: []Part, kind: Bytes, short: Bytes) !void {
+fn alternatives(l: *Lattice, i: usize, end: usize, parts: []Part, kind: lat.Kind, short: lat.Kind) !void {
     _ = try l.add(i, end, parts, kind);
     const last = parts[parts.len - 1].pron;
     if (eq(u8, last, "にー") or eq(u8, last, "ごー")) {
@@ -163,25 +164,30 @@ fn addDigits(l: *Lattice, span: Span) !void {
     const reading = l.model.output == .readings;
     if (digits.len <= 20 and (digits[0] != '0' or digits.len <= 2)) {
         const b = try cardinal(a, if (digits.len == 2 and digits[0] == '0') digits[1..] else digits, l.model.output);
-        _ = try l.add(i, end, b.items, "INTEGER");
+        _ = try l.add(i, end, b.items, .INTEGER);
     }
     if (span.kanji_power or span.separator == ' ') return;
     const has_zero = std.mem.findScalar(u8, digits, '0') != null;
-    for (0..3) |variant| {
-        if (variant == 0 and digits.len == 1 and digits[0] != '2' and digits[0] != '5') continue;
-        if (variant > 0 and !has_zero) continue;
+    const Variant = struct { kind: lat.Kind, short: lat.Kind, zero: ?Part = null };
+    const variants = [_]Variant{
+        .{ .kind = .DIGITS, .short = .DIGITS_S },
+        .{ .kind = .DIGITS_ZERO_REI, .short = .DIGITS_ZERO_REI_S, .zero = part(if (l.model.output == .prons) "れー" else "れい", "零", 1) },
+        .{ .kind = .DIGITS_ZERO_MARU, .short = .DIGITS_ZERO_MARU_S, .zero = part("まる", "丸", 0) },
+    };
+    for (variants) |variant| {
+        if (variant.zero == null and digits.len == 1 and digits[0] != '2' and digits[0] != '5') continue;
+        if (variant.zero != null and !has_zero) continue;
         const parts = try a.alloc(Part, digits.len);
-        for (parts, digits) |*p, c| {
-            p.* = if (c != '0' or variant == 0) digit(c - '0', reading, true) else if (variant == 1) part(if (l.model.output == .prons) "れー" else "れい", "零", 1) else part("まる", "丸", 0);
-        }
-        try alternatives(l, i, end, parts, ([_]Bytes{ "DIGITS", "DIGITS_ZERO_REI", "DIGITS_ZERO_MARU" })[variant], ([_]Bytes{ "DIGITS_S", "DIGITS_ZERO_REI_S", "DIGITS_ZERO_MARU_S" })[variant]);
+        const zero = variant.zero orelse digit(0, reading, true);
+        for (parts, digits) |*p, c| p.* = if (c == '0') zero else digit(c - '0', reading, true);
+        try alternatives(l, i, end, parts, variant.kind, variant.short);
     }
     if (!span.kanji_digit and (digits.len > 1 or digits[0] != '0')) {
         const en = [_]Bytes{ "ぜろ", "わん", "つー", "すりー", "ふぉー", "ふぁいぶ", "しっくす", "せぶん", "えいと", "ないん" };
         const spell = [_]Bytes{ "ゼロ", "ワン", "ツー", "スリー", "フォー", "ファイブ", "シックス", "セブン", "エイト", "ナイン" };
         const parts = try a.alloc(Part, digits.len);
         for (parts, digits) |*p, c| p.* = part(en[c - '0'], spell[c - '0'], if (c == '3') 2 else 1);
-        _ = try l.add(i, end, parts, "DIGITS_EN");
+        _ = try l.add(i, end, parts, .DIGITS_EN);
     }
 }
 
@@ -272,9 +278,9 @@ fn decimal(l: *Lattice, integer: Span, fraction_span: Span) !void {
     for (l.pos[dot].starts.items) |n| {
         if (eq(u8, n.surface, ".") and n.parts.len == 1 and eq(u8, n.pron, "てん")) n.marked = true;
     }
-    try alternatives(l, integer.begin, fraction_span.end, parts, "DECIMAL", "DECIMAL_S");
+    try alternatives(l, integer.begin, fraction_span.end, parts, .DECIMAL, .DECIMAL_S);
 }
-fn date(l: *Lattice, year: ?Span, month: Span, maybe_day: ?Span, era: ?Part, kind: Bytes) !void {
+fn date(l: *Lattice, year: ?Span, month: Span, maybe_day: ?Span, era: ?Part, kind: lat.Kind) !void {
     if (month.hasQuantity() or (maybe_day != null and maybe_day.?.hasQuantity()) or
         (year != null and year.?.hasQuantity())) return;
     const mm = month.value();
@@ -362,19 +368,19 @@ fn dates(l: *Lattice, spans: []const Span, three: bool) !void {
         if (third.end + 1 < l.last and blocked(sep, cp[third.end]) and jp.digit(cp[third.end + 1])) return;
         const era = regnalEra(l, left);
         if (era == null and left.digits.len + right.digits.len + third.digits.len == 3) return;
-        if (era != null and sep != '/') try date(l, left, right, third, era, "DATE_RYMD");
-        if (left.asYear()) try date(l, left, right, third, null, "DATE_YMD");
+        if (era != null and sep != '/') try date(l, left, right, third, era, .DATE_RYMD);
+        if (left.asYear()) try date(l, left, right, third, null, .DATE_YMD);
         if (third.asYear()) {
-            try date(l, third, right, left, null, "DATE_DMY");
-            try date(l, third, left, right, null, "DATE_MDY");
+            try date(l, third, right, left, null, .DATE_DMY);
+            try date(l, third, left, right, null, .DATE_MDY);
         }
     } else {
         if (right.end + 1 < l.last and blocked(sep, cp[right.end]) and jp.digit(cp[right.end + 1])) return;
-        try date(l, null, left, right, null, "DATE_MD");
+        try date(l, null, left, right, null, .DATE_MD);
         if (left.digits.len == 1 and right.digits.len == 1) return;
-        try date(l, null, right, left, null, "DATE_DM");
-        if (right.asYear()) try date(l, right, left, null, null, "DATE_MY");
-        if (left.asYear() and left.digits.len > 2) try date(l, left, right, null, null, "DATE_YM");
+        try date(l, null, right, left, null, .DATE_DM);
+        if (right.asYear()) try date(l, right, left, null, null, .DATE_MY);
+        if (left.asYear() and left.digits.len > 2) try date(l, left, right, null, null, .DATE_YM);
     }
 }
 fn fraction(l: *Lattice, begin: usize, end: usize, whole: ?Span, num: Bytes, den: Bytes) !void {
@@ -388,7 +394,7 @@ fn fraction(l: *Lattice, begin: usize, end: usize, whole: ?Span, num: Bytes, den
     try b.append(a, part("ぶん", "分", 0));
     try b.append(a, part("の", "", 0));
     try b.appendSlice(a, (try cardinal(a, num, l.model.output)).items);
-    _ = try l.add(if (whole) |w| w.begin else begin, end, b.items, "FRACTION");
+    _ = try l.add(if (whole) |w| w.begin else begin, end, b.items, .FRACTION);
 }
 fn ratioSep(c: u21) bool {
     return c == ':' or c == '∶' or c == '-';
@@ -424,7 +430,7 @@ fn basePrefixed(l: *Lattice, spans: []const Span) !void {
         const d = std.fmt.charToDigit(c, base) catch return;
         try b.append(l.a, if (d < 10) digit(d, read, true) else part(@import("foreign.zig").letters[d - 10], raw[k..][0..1], 1));
     }
-    _ = try l.add(left.begin, end, b.items, "BASE_PREFIXED_DIGITS");
+    _ = try l.add(left.begin, end, b.items, .BASE_PREFIXED_DIGITS);
 }
 fn validIntPart(l: *Lattice, span: Span, from: usize) bool {
     const cp = l.text.cp;
@@ -513,7 +519,7 @@ fn populateRatios(l: *Lattice, spans: []const Span) !void {
         try b.append(a, part("たい", "対", 1));
         try b.appendSlice(a, (try cardinal(a, right.digits, l.model.output)).items);
         if (right.digits[0] == '0') b.items[b.items.len - 1] = zero;
-        _ = try l.add(left.begin, right.end, b.items, "RATIO");
+        _ = try l.add(left.begin, right.end, b.items, .RATIO);
     }
 }
 
@@ -532,7 +538,7 @@ fn years(l: *Lattice, span: Span) !void {
         const year = try cardinal(l.a, span.digits[k .. k + 4], l.model.output);
         try b.appendSlice(l.a, year.items);
     }
-    _ = try l.add(span.begin, span.end, b.items, "YEARS_LIST");
+    _ = try l.add(span.begin, span.end, b.items, .YEARS_LIST);
 }
 
 pub fn populateAll(l: *Lattice) !void {

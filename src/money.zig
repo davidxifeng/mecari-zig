@@ -119,7 +119,7 @@ const Amount = struct {
     fraction: Bytes,
     magnitude: []const u21,
 
-    const Options = struct { kind: Bytes, country: bool, allow_subunits: bool };
+    const Options = struct { kind: lat.Kind, country: bool, allow_subunits: bool };
 
     fn asSubunits(self: Amount, info: bin.Table, digits: *[3]u8) !?Bytes {
         const scale: usize = switch (try info.number(u8, 1)) {
@@ -143,13 +143,13 @@ const Amount = struct {
         const sub_country = try info.field(4) != null;
         var options = std.ArrayList(Options).initBuffer(out);
         if (mode != 1 or !country) {
-            if (sub or !frac) options.appendAssumeCapacity(.{ .kind = "MONEY", .country = false, .allow_subunits = true });
-            if (frac) options.appendAssumeCapacity(.{ .kind = "MONEY_AS_DECIMAL", .country = false, .allow_subunits = false });
+            if (sub or !frac) options.appendAssumeCapacity(.{ .kind = .MONEY, .country = false, .allow_subunits = true });
+            if (frac) options.appendAssumeCapacity(.{ .kind = .MONEY_AS_DECIMAL, .country = false, .allow_subunits = false });
         }
         if (mode != 2) {
             if ((sub and (if (whole) country else sub_country)) or (!frac and country))
-                options.appendAssumeCapacity(.{ .kind = "MONEY_WITH_COUNTRY", .country = true, .allow_subunits = true });
-            if (country and frac) options.appendAssumeCapacity(.{ .kind = "MONEY_WITH_COUNTRY_AS_DECIMAL", .country = true, .allow_subunits = false });
+                options.appendAssumeCapacity(.{ .kind = .MONEY_WITH_COUNTRY, .country = true, .allow_subunits = true });
+            if (country and frac) options.appendAssumeCapacity(.{ .kind = .MONEY_WITH_COUNTRY_AS_DECIMAL, .country = true, .allow_subunits = false });
         }
         return options.items;
     }

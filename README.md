@@ -56,10 +56,19 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
-- `Model.load` 持有文件内容。已有内存映射或字节切片时可用 `Model.init(allocator, bytes)`，调用方需保证字节在 `model.deinit()` 前有效且不变。请使用可信模型。
-- 多个线程可以共享一个初始化后的只读模型。每个线程各自持有一个 `Analyzer`。它复用临时内存，下一次调用 `analyze` 或释放分析器后，前一次结果失效。需长期保存时请复制所需字段。
+- `Model.load` 从当前目录读取模型。有打开的 `std.Io.Dir` 时，可用 `Model.loadFromDir(allocator, io, dir, path)`。两者都由模型持有文件内容。已有内存映射或字节切片时可用 `Model.init(allocator, bytes)`，调用方需保证字节在 `model.deinit()` 前有效且不变。请使用可信模型。
+- 多个线程可以共享一个初始化后的只读模型。每个线程各自持有一个 `Analyzer`，并在释放模型前先释放分析器。分析器复用临时内存，下一次调用 `analyze` 时（即使调用失败）或释放分析器后，前一次结果失效。
 - `result.normalized[token.start..token.end]` 等于 `token.surface`。偏移以规范化文本的 UTF-8 字节为单位。`token.parts` 保存读音片段，每个片段的 `accent` 可为空。单个数字的词元类型为 `INTEGER`，`INTEGER_OR_DIGIT` 仅用于特征打分。
-- `mecari.Moras{ .rest = pronunciation }` 可迭代音拍。例如「きょう」依次返回「きょ」「う」。
+- 用 `var moras = mecari.Moras.init(pronunciation);` 创建音拍迭代器。对「きょう」调用 `moras.next()` 会依次返回「きょ」「う」和 `null`。用 `{f}` 格式化 `Accent` 可输出与命令行相同的标记，如 `^3`、`>0`。
+
+需要跨调用保留完整结果时，在下一次分析前调用 `result.clone(allocator)`。返回的 `OwnedResult` 持有独立副本，释放分析器和模型之后仍可通过 `saved.value` 读取。
+
+```zig
+var saved = try result.clone(allocator);
+defer saved.deinit();
+_ = try analyzer.analyze("次の文です。");
+std.debug.print("{s}\n", .{saved.value.normalized});
+```
 
 ## 推理范围
 
@@ -67,7 +76,8 @@ pub fn main(init: std.process.Init) !void {
 
 | 上游模块 | Zig 源码 |
 | --- | --- |
-| 模型加载、词典及量化权重索引 | [root](src/root.zig)、[binary](src/binary.zig)、[trie](src/trie.zig)、[bitmap](src/bitmap.zig)、[hash](src/hash.zig) |
+| 推理接口、结果与内存管理 | [root](src/root.zig) |
+| 模型加载、词典及量化权重索引 | [model](src/model.zig)、[binary](src/binary.zig)、[trie](src/trie.zig)、[bitmap](src/bitmap.zig)、[hash](src/hash.zig) |
 | 输入规范化、字符属性和网址识别 | [text](src/text.zig)、[icu](src/icu.zig)、[url](src/url.zig) |
 | 数字切分、数词、日期、时间和金额 | [numeric_spans](src/numeric_spans.zig)、[numbers](src/numbers.zig)、[time](src/time.zig)、[money](src/money.zig) |
 | 罗马字解析、外语转写及受约束的 A* 搜索 | [romaji](src/romaji.zig)、[foreign](src/foreign.zig) |

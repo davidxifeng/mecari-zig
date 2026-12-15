@@ -262,7 +262,7 @@ pub fn predict(l: *const lat.Lattice, path: []*Node, index: *const Index) !void 
     for (units, 0..) |*unit, k| {
         const p = unit.part.pron;
         const rule = rules.advance(p);
-        var it = jp.Moras{ .rest = p };
+        var it = jp.Moras.init(p);
         var moras: [max_moras]Bytes = undefined;
         while (it.next()) |mo| {
             if (unit.count < moras.len) moras[unit.count] = mo;

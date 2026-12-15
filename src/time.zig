@@ -184,7 +184,7 @@ fn populateTime(l: *Lattice, spans: []const nums.Span) !usize {
         if (tz) |letters| for (letters, 0..) |c, j| {
             if (std.ascii.isAlphabetic(c)) try b.append(l.a, part(@import("foreign.zig").letters[std.ascii.toLower(c) - 'a'], letters[j..][0..1], 1));
         };
-        _ = try l.add(start, stop, b.items, "TIME_OF_DAY_24");
+        _ = try l.add(start, stop, b.items, .TIME_OF_DAY_24);
         if (tz != null) return consumed;
     }
     const before = t.slice(0, left.begin);
@@ -193,6 +193,6 @@ fn populateTime(l: *Lattice, spans: []const nums.Span) !usize {
     var b: Parts = .empty;
     try b.append(l.a, if (hour < 13) part("ごぜん", "午前", 1) else part("ごご", "午後", 1));
     try clock(l, &b, if (hour == 0) 12 else if (hour > 12) hour - 12 else hour, m, sec);
-    _ = try l.add(start, stop, b.items, "TIME_OF_DAY_12");
+    _ = try l.add(start, stop, b.items, .TIME_OF_DAY_12);
     return consumed;
 }

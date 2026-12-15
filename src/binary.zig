@@ -1,6 +1,7 @@
 // Copyright 2026 Google LLC. Adapted to Zig from Subako NLP and Gloop.
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
+const Bitmap = @import("bitmap.zig");
 const hash = @import("hash.zig").hash;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
@@ -166,46 +167,65 @@ pub const EliasFano = struct {
 /// the k-th zero minus k gives the number of keys preceding that delimiter.
 /// Keep low bits and quantized weights in the model without unpacking them.
 pub const Index = struct {
-    high: @import("bitmap.zig"),
+    high: Bitmap,
     max_bucket: usize,
     low: Bytes,
     width: u6,
     codebook: Bytes,
     indices: Bytes,
-    kind: u8,
+    encoding: Encoding,
+
+    const Encoding = enum(u8) { direct = 1, quantized8 = 2, quantized16 = 3 };
+
+    fn loadIndices(comptime T: type, weights: Table, count: usize, entries: usize) !Bytes {
+        const data = try weights.vector(1, @sizeOf(T));
+        if (data.len / @sizeOf(T) != count) return invalid;
+        if (entries <= std.math.maxInt(T)) {
+            for (0..count) |i| {
+                if (try get(T, data, i * @sizeOf(T)) >= entries) return invalid;
+            }
+        }
+        return data;
+    }
 
     pub fn init(a: Allocator, t: Table) !Index {
         const ef = try EliasFano.init(try t.bytes(0));
-        const kind = try t.number(u8, 1);
-        if (try t.number(u8, 3) != 0 or kind < 1 or kind > 3) return error.UnsupportedEncoding;
+        const raw = try t.number(u8, 1);
+        if (try t.number(u8, 3) != 0) return error.UnsupportedEncoding;
+        const encoding = std.enums.fromInt(Encoding, raw) orelse return error.UnsupportedEncoding;
         const weights = try t.child(2);
         const codebook = try weights.vector(0, 4);
-        const indices = if (kind == 1) "" else try weights.vector(1, kind - 1);
-        if ((if (kind == 1) codebook.len / 4 else indices.len / (kind - 1)) != ef.count) return invalid;
-        if (kind != 1 and codebook.len / 4 < (if (kind == 2) @as(usize, 256) else 65536)) {
-            for (0..ef.count) |i| {
-                const j: usize = if (kind == 2) indices[i] else try get(u16, indices, i * 2);
-                if (j >= codebook.len / 4) return invalid;
-            }
-        }
+        const entries = codebook.len / 4;
+        const indices: Bytes = switch (encoding) {
+            .direct => if (entries == ef.count) "" else return invalid,
+            .quantized8 => try loadIndices(u8, weights, ef.count, entries),
+            .quantized16 => try loadIndices(u16, weights, ef.count, entries),
+        };
         const max_bucket = @as(usize, ef.max) >> ef.width;
-        const high = try @import("bitmap.zig").init(a, ef.high, ef.count + max_bucket, ef.count, true, false);
-        return .{ .high = high, .max_bucket = max_bucket, .width = ef.width, .low = ef.low, .kind = kind, .indices = indices, .codebook = codebook };
+        return .{
+            .high = try Bitmap.init(a, ef.high, ef.count + max_bucket, ef.count, .zeros),
+            .max_bucket = max_bucket,
+            .width = ef.width,
+            .low = ef.low,
+            .encoding = encoding,
+            .indices = indices,
+            .codebook = codebook,
+        };
     }
     pub fn weight(self: *const Index, key: Bytes) f32 {
         const fp: usize = hash(key);
         const b = fp >> self.width;
         if (b > self.max_bucket) return 0;
-        const pos = if (b == 0) 0 else self.high.select(false, b - 1) + 1;
+        const pos = if (b == 0) 0 else self.high.select(.zero, b - 1) + 1;
         const first = pos - b;
         const needle = fp - (b << self.width);
         for (first..first + self.high.runOfOnes(pos)) |i| {
             const k = packedInt(self.low, i, self.width);
             if (k == needle) {
-                const j: usize = switch (self.kind) {
-                    1 => i,
-                    2 => self.indices[i],
-                    else => std.mem.readInt(u16, self.indices[2 * i ..][0..2], .little),
+                const j: usize = switch (self.encoding) {
+                    .direct => i,
+                    .quantized8 => self.indices[i],
+                    .quantized16 => std.mem.readInt(u16, self.indices[2 * i ..][0..2], .little),
                 };
                 return @bitCast(std.mem.readInt(u32, self.codebook[j * 4 ..][0..4], .little));
             }

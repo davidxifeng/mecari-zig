@@ -183,7 +183,7 @@ fn changeFor(l: *lat.Lattice, num: *lat.Node, suf: *lat.Node) !?Change {
     return change;
 }
 fn decimalFractionDigits(l: *lat.Lattice, num: *lat.Node) !usize {
-    if (!eq(u8, num.kind, "DECIMAL")) return 0;
+    if (num.kind != .DECIMAL) return 0;
     const end = @min(l.last, num.end + 1);
     const spans = try @import("numeric_spans.zig").findNumericSpans(l.a, l.text.cp[num.begin..end], l.model.output != .tenji);
     for (spans) |span| {
@@ -216,7 +216,7 @@ fn tenjiNumber(n: *const lat.Node) bool {
     return eq(u8, n.pron, ([_]Bytes{ "ぜろ", "いち", "に", "さん", "よん", "ご", "ろく", "なな", "はち", "きゅー" })[d]);
 }
 fn isNumberNode(n: *const lat.Node, tenji: bool) bool {
-    return eq(u8, n.kind, "INTEGER") or eq(u8, n.kind, "DECIMAL") or eq(u8, n.kind, "FRACTION") or
+    return n.kind == .INTEGER or n.kind == .DECIMAL or n.kind == .FRACTION or
         (eq(u8, n.surface, "何") and n.parts.len == 1 and (eq(u8, n.pron, "なに") or eq(u8, n.pron, "なん"))) or
         std.mem.find(u8, n.surface, "数") != null or std.mem.find(u8, n.surface, "いく") != null or
         (tenji and tenjiNumber(n));
@@ -236,7 +236,7 @@ fn findAllSandhiAtBoundary(l: *lat.Lattice, at: usize, matches: *std.ArrayList(M
     for (l.pos[at].ends.items) |num| {
         if (!isNumberNode(num, l.model.output == .tenji)) continue;
         for (l.pos[at].starts.items) |suf| {
-            if (suf.kind.len != 0 or suf.parts.len != 1 or !l.fullyConnectedLeft(suf)) continue;
+            if (suf.kind != null or suf.parts.len != 1 or !l.fullyConnectedLeft(suf)) continue;
             const change = try changeFor(l, num, suf) orelse continue;
             const num_changed = !eq(u8, change.num, num.parts[num.parts.len - 1].pron);
             const suf_changed = !eq(u8, change.suffix, suf.pron);
@@ -268,7 +268,7 @@ fn clone(l: *lat.Lattice, clones: *Clones, key: Bytes, src: *Node, ending: Bytes
     if (entry.found_existing) return entry.value_ptr.*;
     const parts = try l.a.dupe(lat.Part, src.parts);
     if (suffix) parts[0] = .{ .pron = ending } else parts[parts.len - 1].pron = ending;
-    const n = try l.add(src.begin, src.end, parts, "");
+    const n = try l.add(src.begin, src.end, parts, null);
     n.kind = src.kind;
     n.sandhi = if (suffix) .suffix else .num;
     entry.value_ptr.* = n;
@@ -283,7 +283,7 @@ fn applySandhiAtBoundary(l: *lat.Lattice, at: usize, matches: []const Match) !vo
     var suffixes: Clones = .empty;
     var pairs: std.StringHashMapUnmanaged(void) = .empty;
     for (matches) |m| {
-        if (m.num.kind.len != 0) {
+        if (m.num.kind != null) {
             if (m.existing_num) |n| n.kind = m.num.kind;
         }
         const left = try fullPron(l.a, m.num, m.change.num);

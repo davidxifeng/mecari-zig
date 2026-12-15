@@ -50,21 +50,22 @@ const keys = blk: {
     for (geminatable) |c| table.valid[c - 'a'][c - 'a'] = true;
     break :blk table;
 };
-fn kana(a: Allocator, word: Bytes) !?Bytes {
-    return kanaImpl(true, a, word);
-}
-fn kanaImpl(comptime emit: bool, a: Allocator, word: Bytes) !?Bytes {
+
+// With a null allocator, validate the same path without producing kana.
+fn kana(allocator: ?Allocator, word: Bytes) !?Bytes {
     var result: std.ArrayList(u8) = .empty;
     const stop = std.mem.endsWith(u8, word, "'");
     var s = word[0 .. word.len - @as(usize, @intFromBool(stop))];
     while (s.len != 0) {
         if (s[0] == '.' or s[0] == '-') {
-            if (emit and s[0] == '-') try result.appendSlice(a, "ー");
+            if (allocator) |a| {
+                if (s[0] == '-') try result.appendSlice(a, "ー");
+            }
             s = s[1..];
             continue;
         }
         if (s.len >= 2 and s[0] == s[1] and contains(geminatable, s[0])) {
-            if (emit) try result.appendSlice(a, "っ");
+            if (allocator) |a| try result.appendSlice(a, "っ");
             s = s[1..];
         }
         var len: usize = 0;
@@ -73,16 +74,18 @@ fn kanaImpl(comptime emit: bool, a: Allocator, word: Bytes) !?Bytes {
             const pos = keys.kana[code(s[0..len])];
             if (pos == 0) continue;
             const k = data[pos - 1 ..];
-            if (emit) try result.appendSlice(a, k[0..std.mem.findScalar(u8, k, '\t').?]);
+            if (allocator) |a| try result.appendSlice(a, k[0..std.mem.findScalar(u8, k, '\t').?]);
             s = s[len..];
             break;
         } else return null;
     }
-    if (emit and stop) try result.appendSlice(a, "っ");
+    if (allocator) |a| {
+        if (stop) try result.appendSlice(a, "っ");
+    }
     return result.items;
 }
 fn canConvert(s: Bytes) bool {
-    return (kanaImpl(false, undefined, s) catch unreachable) != null;
+    return (kana(null, s) catch unreachable) != null;
 }
 
 // Validate a right-to-left path in the same seven-byte window as upstream.
@@ -416,7 +419,7 @@ pub const Converter = struct {
     }
 };
 fn accent(a: Allocator, s: Bytes) !u8 {
-    var it = jp.Moras{ .rest = s };
+    var it = jp.Moras.init(s);
     var weak: std.ArrayList(bool) = .empty;
     while (it.next()) |m| try weak.append(a, switch (jp.first(m)) {
         'ん', 'っ', 'ー' => true,
@@ -464,7 +467,7 @@ fn transliterate(l: *lat.Lattice, i: usize, end: usize, s: Bytes) !bool {
         if (parts.items.len == before) return false;
     }
     if (parts.items.len == 0) return false;
-    (try l.add(i, end, parts.items, "")).foreign_type = "ASWD";
+    (try l.add(i, end, parts.items, null)).foreign_type = .ASWD;
     return true;
 }
 pub const letters = [_]Bytes{ "えー", "びー", "しー", "でぃー", "いー", "えふ", "じー", "えいち", "あい", "じぇー", "けー", "える", "えむ", "えぬ", "おー", "ぴー", "きゅー", "あーる", "えす", "てぃー", "ゆー", "ぶい", "だぶりゅー", "えっくす", "わい", "ぜっと" };
@@ -485,7 +488,7 @@ pub fn populate(l: *lat.Lattice, i: usize, start: usize, end: usize) !bool {
     if (s.len > 4 and vowels != 0 and vowels != s.len and lower > 1 and l.pos[start].url == .NONE) return word;
     const parts = try l.a.alloc(lat.Part, s.len);
     for (parts, s, 0..) |*p, c, j| p.* = .{ .pron = letters[std.ascii.toUpper(c) - 'A'], .accents = "\x01", .spelling = s[j..][0..1] };
-    (try l.add(i, end, parts, "")).foreign_type = "LSEQ";
+    (try l.add(i, end, parts, null)).foreign_type = .LSEQ;
     return true;
 }
 

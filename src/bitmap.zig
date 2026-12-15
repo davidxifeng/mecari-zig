@@ -11,11 +11,16 @@ ranks: []const u32,
 zero_samples: []const u32,
 one_samples: []const u32,
 
-pub fn init(a: Allocator, data: []const u8, len: usize, ones: usize, comptime zeros: bool, comptime ones_select: bool) !Bitmap {
+const Sampling = enum { none, zeros, ones, both };
+const Bit = enum { zero, one };
+
+pub fn init(a: Allocator, data: []const u8, len: usize, ones: usize, comptime sampling: Sampling) !Bitmap {
+    const sample_zeros = sampling == .zeros or sampling == .both;
+    const sample_ones = sampling == .ones or sampling == .both;
     if (len > std.math.maxInt(u32) or len > data.len * 8 or ones > len) return invalid;
     const ranks = try a.alloc(u32, (len + 63) / 64 + 1);
-    const zs = try a.alloc(u32, if (zeros) (len - ones + 63) / 64 else 0);
-    const os = try a.alloc(u32, if (ones_select) (ones + 63) / 64 else 0);
+    const zs = try a.alloc(u32, if (sample_zeros) (len - ones + 63) / 64 else 0);
+    const os = try a.alloc(u32, if (sample_ones) (ones + 63) / 64 else 0);
     const bm = Bitmap{ .data = data, .len = len, .ranks = ranks, .zero_samples = zs, .one_samples = os };
     var pop: usize = 0;
     var z: usize = 0;
@@ -25,12 +30,12 @@ pub fn init(a: Allocator, data: []const u8, len: usize, ones: usize, comptime ze
         const end = @min(len, 64 * (i + 1));
         const mask = @as(u64, std.math.maxInt(u64)) >> @as(u6, @truncate(0 -% end));
         pop += @popCount(bm.word(i) & mask);
-        if (zeros and end - pop > z * 64) {
+        if (sample_zeros and end - pop > z * 64) {
             if (z >= zs.len) return invalid;
             zs[z] = @intCast(i);
             z += 1;
         }
-        if (ones_select and pop > o * 64) {
+        if (sample_ones and pop > o * 64) {
             if (o >= os.len) return invalid;
             os[o] = @intCast(i);
             o += 1;
@@ -55,17 +60,17 @@ pub fn rank(b: Bitmap, i: usize) usize {
     const mask = (@as(u64, 1) << @truncate(i)) - 1;
     return b.ranks[i / 64] + @popCount(b.word(i / 64) & mask);
 }
-fn before(b: Bitmap, comptime one: bool, w: usize) usize {
-    return if (one) b.ranks[w] else w * 64 - b.ranks[w];
+fn before(b: Bitmap, comptime bit: Bit, w: usize) usize {
+    return if (bit == .one) b.ranks[w] else w * 64 - b.ranks[w];
 }
 /// Position of the k-th occurrence, with k starting at zero.
-pub fn select(b: Bitmap, comptime one: bool, k: usize) usize {
-    const samples = if (one) b.one_samples else b.zero_samples;
+pub fn select(b: Bitmap, comptime bit: Bit, k: usize) usize {
+    const samples = if (bit == .one) b.one_samples else b.zero_samples;
     var w: usize = samples[k / 64];
-    while (b.before(one, w + 1) <= k) w += 1;
-    const within = k - b.before(one, w);
+    while (b.before(bit, w + 1) <= k) w += 1;
+    const within = k - b.before(bit, w);
     const value = b.word(w);
-    const bits = if (one) value else ~value;
+    const bits = if (bit == .one) value else ~value;
     // Byte-wise prefix counts let us locate the selected byte in one
     // comparison. No byte exceeds 64 and each subtraction starts at 128.
     const lanes = @as(@Vector(8, u8), @bitCast(bits));

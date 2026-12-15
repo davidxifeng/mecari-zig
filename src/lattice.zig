@@ -4,7 +4,7 @@ const std = @import("std");
 const jp = @import("text.zig");
 const url = @import("url.zig");
 const Icu = @import("icu.zig");
-const Model = @import("root.zig").Model;
+const Model = @import("model.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const eq = std.mem.eql;
@@ -12,6 +12,12 @@ pub const Accent = struct {
     phrase_start: bool,
     /// One-based mora index within this part. Zero indicates no local downstep.
     downstep: u8,
+
+    /// Write the Mecari pitch marker, e.g. ^3 or >0.
+    pub fn format(self: Accent, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeByte(if (self.phrase_start) '^' else '>');
+        try writer.print("{d}", .{self.downstep});
+    }
 };
 pub const Part = struct {
     accent: ?Accent = null,
@@ -19,6 +25,39 @@ pub const Part = struct {
     spelling: Bytes = "",
     accents: Bytes = "",
 };
+// Tag names are the exact feature keys and public Token.kind strings.
+// A plain dictionary or unknown node has no semiotic kind.
+pub const Kind = enum {
+    INTEGER,
+    DIGITS,
+    DIGITS_S,
+    DIGITS_ZERO_REI,
+    DIGITS_ZERO_REI_S,
+    DIGITS_ZERO_MARU,
+    DIGITS_ZERO_MARU_S,
+    DIGITS_EN,
+    DECIMAL,
+    DECIMAL_S,
+    BASE_PREFIXED_DIGITS,
+    FRACTION,
+    RATIO,
+    TIME_OF_DAY_12,
+    TIME_OF_DAY_24,
+    DATE_RYMD,
+    DATE_YMD,
+    DATE_DMY,
+    DATE_MDY,
+    DATE_MD,
+    DATE_DM,
+    DATE_MY,
+    DATE_YM,
+    YEARS_LIST,
+    MONEY,
+    MONEY_AS_DECIMAL,
+    MONEY_WITH_COUNTRY,
+    MONEY_WITH_COUNTRY_AS_DECIMAL,
+};
+
 pub const Node = struct {
     begin: usize,
     start: usize,
@@ -27,9 +66,9 @@ pub const Node = struct {
     pron: Bytes,
     spaced: Bytes,
     parts: []Part,
-    kind: Bytes = "",
+    kind: ?Kind = null,
     sandhi: enum { none, num, suffix } = .none,
-    foreign_type: Bytes = "",
+    foreign_type: ?enum { ASWD, LSEQ } = null,
     marked: bool = false,
     reachable: bool = false,
     score: f32 = 0,
@@ -43,7 +82,10 @@ pub const Node = struct {
     }
 
     pub fn identity(n: *const Node) Bytes {
-        return if (n.parts.len != 1 and n.kind.len != 0) n.kind else n.surface;
+        if (n.parts.len != 1) {
+            if (n.kind) |kind| return @tagName(kind);
+        }
+        return n.surface;
     }
 };
 const Position = struct {
@@ -104,7 +146,7 @@ pub const Lattice = struct {
         while (j < l.last and l.text.cats[j] == 'c') j += 1;
         return j;
     }
-    pub fn add(l: *Lattice, i: usize, end: usize, parts: []Part, kind: Bytes) !*Node {
+    pub fn add(l: *Lattice, i: usize, end: usize, parts: []Part, kind: ?Kind) !*Node {
         const a = l.a;
         const start = l.skip(i);
         var pron = parts[0].pron;
@@ -115,10 +157,10 @@ pub const Lattice = struct {
             pron = try std.mem.concat(a, u8, sounds);
             spaced = try std.mem.join(a, " ", sounds);
         }
-        if (kind.len > 0) {
+        if (kind != null) {
             var found: ?*Node = null;
             for (l.pos[i].starts.items) |prev| {
-                if (prev.end == end and prev.kind.len == 0 and eq(u8, prev.pron, pron)) {
+                if (prev.end == end and prev.kind == null and eq(u8, prev.pron, pron)) {
                     prev.kind = kind;
                     prev.parts = parts;
                     prev.spaced = spaced;
@@ -135,10 +177,10 @@ pub const Lattice = struct {
         if (l.pos[end].left == null or l.pos[end].left.?.begin > i) l.pos[end].left = node;
         return node;
     }
-    pub fn single(l: *Lattice, i: usize, end: usize, pron: Bytes, kind: Bytes) !*Node {
+    fn single(l: *Lattice, i: usize, end: usize, pron: Bytes) !void {
         const parts = try l.a.alloc(Part, 1);
         parts[0] = .{ .pron = pron };
-        return l.add(i, end, parts, kind);
+        _ = try l.add(i, end, parts, null);
     }
     fn insert(l: *Lattice, i: usize, end: usize, id: u32) !void {
         if (l.scratch.items.len == 0) try l.scratch.resize(l.a, 256);
@@ -154,13 +196,13 @@ pub const Lattice = struct {
         var entries = std.mem.splitScalar(u8, data, 1);
         while (entries.next()) |entry| {
             if (entry.len == 0) {
-                _ = try l.single(i, end, "*", "");
+                try l.single(i, end, "*");
                 continue;
             }
             const parts = try l.a.alloc(Part, 1 + std.mem.countScalar(u8, entry, 2));
             var it = std.mem.splitScalar(u8, entry, 2);
             for (parts) |*p| p.* = try decode(l.a, it.next().?);
-            _ = try l.add(i, end, parts, "");
+            _ = try l.add(i, end, parts, null);
         }
     }
     fn dictionary(l: *Lattice) !void {
@@ -203,11 +245,11 @@ pub const Lattice = struct {
         }
         if (!allow) return;
         if (try jp.kanaReading(l.a, t.cp[start..end])) |pron| {
-            _ = try l.single(i, end, pron, "");
+            try l.single(i, end, pron);
             return;
         }
         if (try @import("foreign.zig").populate(l, i, start, end)) return;
-        _ = try l.single(i, end, "*", "");
+        try l.single(i, end, "*");
     }
     // Erase both adjacency entries and rebuild the longest-context caches
     // used by the feature extractor. Preserve insertion order on score ties.
@@ -257,7 +299,7 @@ pub const Lattice = struct {
         for (l.pos) |p| {
             const first = spans.items.len;
             next: for (p.starts.items) |n| {
-                if (n.kind.len == 0) continue;
+                if (n.kind == null) continue;
                 for (spans.items[first..]) |s| if (s.end == n.end) continue :next;
                 try spans.append(l.a, n);
             }
@@ -289,7 +331,7 @@ pub const Lattice = struct {
             for (l.pos[i].ends.items) |prev| {
                 if (prev.begin != i - 1 or prev.parts.len != 1) continue;
                 if (eq(u8, prev.pron, "∅") or eq(u8, prev.pron, "*") or std.mem.startsWith(u8, prev.pron, "sil")) continue;
-                const node = try l.add(i, i + 1, try l.a.dupe(Part, prev.parts), "");
+                const node = try l.add(i, i + 1, try l.a.dupe(Part, prev.parts), null);
                 node.parts[0].spelling = "々";
                 try node.constrain(l.a, prev);
             }
@@ -409,7 +451,7 @@ pub const Lattice = struct {
     }
 
     fn hasSemiotic(nodes: []const *Node) bool {
-        for (nodes) |n| if (n.kind.len > 0) return true;
+        for (nodes) |n| if (n.kind != null) return true;
         return false;
     }
 

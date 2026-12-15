@@ -1,6 +1,7 @@
 const std = @import("std");
 const mecari = @import("mecari");
 const Io = std.Io;
+
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
@@ -24,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
             try out.print("{s}\t{s}", .{ node.surface, node.pronunciation });
             if (model.hasPitch()) for (node.parts) |part| {
                 try out.print("\t{s}", .{part.pronunciation});
-                if (part.accent) |accent| try out.print("{c}{d}", .{ @as(u8, if (accent.phrase_start) '^' else '>'), accent.downstep });
+                if (part.accent) |accent| try out.print("{f}", .{accent});
             };
             try out.writeByte('\n');
         }

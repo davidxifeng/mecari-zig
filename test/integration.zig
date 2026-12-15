@@ -154,3 +154,38 @@ test "numeric spans preserve ambiguous separators and the word after a postal co
     const year = try analyzer.analyze("1、123");
     try testing.expectEqualStrings("YEARS_LIST", year.tokens[0].kind.?);
 }
+
+fn checkClone(allocator: std.mem.Allocator, result: mecari.Result) !void {
+    var copy = try result.clone(allocator);
+    defer copy.deinit();
+    try testing.expectEqualDeep(result, copy.value);
+}
+
+test "a cloned result survives analyzer reuse and model deinit" {
+    const a = testing.allocator;
+    var saved = blk: {
+        var dir = try std.Io.Dir.cwd().openDir(testing.io, "models", .{});
+        defer dir.close(testing.io);
+        var model = try mecari.Model.loadFromDir(a, testing.io, dir, "mecari_readings_pitch.bin");
+        defer model.deinit();
+        var analyzer = mecari.Analyzer.init(a, &model);
+        defer analyzer.deinit();
+        const result = try analyzer.analyze("　£1.01　");
+        try testing.checkAllAllocationFailures(a, checkClone, .{result});
+        var copy = try result.clone(a);
+        errdefer copy.deinit();
+        _ = try analyzer.analyze("東京都に行きます。");
+        break :blk copy;
+    };
+    defer saved.deinit();
+
+    const token = saved.value.tokens[0];
+    try testing.expectEqualStrings("£1.01", saved.value.normalized);
+    try testing.expectEqualStrings("£1.01", token.surface);
+    try testing.expectEqualStrings("MONEY", token.kind.?);
+    try testing.expectEqualStrings("いちぽんどいちぺにー", token.pronunciation);
+    try testing.expectEqualStrings("ペニー", token.parts[3].spelling);
+    var moras = mecari.Moras.init(token.parts[3].pronunciation);
+    try testing.expectEqualStrings("ぺ", moras.next().?);
+    try testing.expectFmt("^0 >1", "{f} {f}", .{ token.parts[0].accent.?, token.parts[3].accent.? });
+}

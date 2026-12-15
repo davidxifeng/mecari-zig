@@ -305,8 +305,14 @@ pub fn number(c: u21) bool {
 pub fn digit(c: u21) bool {
     return c >= '0' and c <= '9';
 }
+/// Iterates over kana moras without copying the input.
 pub const Moras = struct {
     rest: Bytes,
+
+    pub fn init(pronunciation: Bytes) Moras {
+        return .{ .rest = pronunciation };
+    }
+
     pub fn next(self: *Moras) ?Bytes {
         while (self.rest.len != 0) {
             const s = self.rest;

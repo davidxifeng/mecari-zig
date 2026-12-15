@@ -1,0 +1,169 @@
+// Copyright 2026 Google LLC. Adapted from JapaneseFeatureExtractor v3.
+// SPDX-License-Identifier: Apache-2.0
+const std = @import("std");
+const jp = @import("text.zig");
+const lat = @import("lattice.zig");
+const Node = lat.Node;
+const Index = @import("binary.zig").Index;
+const Bytes = []const u8;
+
+const Adder = struct {
+    index: *const Index,
+    sum: f32 = 0,
+    key: []u8,
+    fn add(f: *Adder, weight: f32, parts: []const Bytes) void {
+        var len: usize = 0;
+        for (parts) |p| {
+            @memcpy(f.key[len..][0..p.len], p);
+            len += p.len;
+        }
+        f.sum += weight * f.index.weight(f.key[0..len]);
+    }
+    fn salient(f: *Adder, l: *const lat.Lattice, n: *const Node, id: Bytes) void {
+        const items = l.indicators.items;
+        for (items, 0..) |item, i| {
+            if (item.at + 32 < n.start) continue;
+            if (item.at > n.start + 16) break;
+            var seen_left = false;
+            var seen_right = false;
+            var j = i;
+            while (j > 0) {
+                j -= 1;
+                const prev = items[j];
+                if (prev.at + 32 < n.start) break;
+                if (!std.mem.eql(u8, item.token, prev.token)) continue;
+                if (prev.at <= n.start) seen_left = true;
+                if (prev.at >= n.start) seen_right = true;
+            }
+            if (!seen_left and item.at <= n.start) f.add(1, &.{ "SALIENT:>=-32:", item.token, ":", id });
+            if (!seen_right and item.at >= n.start) f.add(1, &.{ "SALIENT:<=16:", item.token, ":", id });
+        }
+    }
+    fn context(f: *Adder, l: *const lat.Lattice, n: *const Node, id: Bytes) void {
+        const l1 = l.pos[n.begin].left;
+        const r1 = l.pos[n.end].right;
+        if (l1) |left| {
+            f.add(0.5, &.{ "W-1:", id, "/", left.identity() });
+            f.add(0.5, &.{ "C-1:", id, "/", l.text.cats[left.begin..left.end] });
+        }
+        if (r1) |right| {
+            f.add(0.5, &.{ "W+1:", id, "/", right.identity() });
+            f.add(0.5, &.{ "C+1:", id, "/", l.text.cats[right.begin..right.end] });
+        }
+        if (l1) |left| if (l.pos[left.begin].left) |ll| {
+            f.add(0.5, &.{ "W2-1:", id, "/", ll.identity(), "/", left.identity() });
+        };
+        if (r1) |right| if (l.pos[right.end].right) |rr| {
+            f.add(0.5, &.{ "W2+1:", id, "/", right.identity(), "/", rr.identity() });
+            if (l.pos[rr.end].right) |rrr| f.add(0.5, &.{ "W3+1:", id, "/", right.identity(), "/", rr.identity(), "/", rrr.identity() });
+        };
+        if (l1 != null and r1 != null) f.add(0.5, &.{ "W2+0:", id, "/", l1.?.identity(), "/", r1.?.identity() });
+    }
+};
+pub fn score(l: *lat.Lattice, n: *Node) !f32 {
+    const t = l.text;
+
+    const needed = t.bytes.len + n.spaced.len + 128;
+    try l.scratch.resize(l.a, needed);
+    var f = Adder{ .index = &l.model.weights, .key = l.scratch.items };
+    const len = n.end - n.begin;
+    const size: f32 = @floatFromInt(len);
+    var buf: [32]u8 = undefined;
+    f.add(1, &.{ "W:", n.surface });
+    f.add(1, &.{ "C:", t.cats[n.begin..n.end] });
+    f.add(1, &.{ "WL:", try std.fmt.bufPrint(&buf, "{d}", .{len}) });
+    f.add(@sqrt(size), &.{"SQL"});
+    f.add(size * 0.5, &.{"LL"});
+    if (n.parts.len == 1 or n.kind.len == 0) {
+        f.add(1, &.{ "R:", n.spaced });
+        f.add(1, &.{ "WR:", n.surface, "/", n.spaced });
+        const plen = @as(f64, @floatFromInt(n.spaced.len)) / 3;
+        f.add(@floatCast(@sqrt(plen)), &.{"SQRL"});
+        f.add(@floatCast(plen * 0.5), &.{"LRL"});
+    }
+    for ([2]usize{ n.begin, n.end }, 0..) |at, k| {
+        for (at -| 2..at + 1) |i| {
+            for (1..4) |d| {
+                if (i + d >= t.cp.len) break;
+                const prefix = ([_]Bytes{ "0_", "-1_", "-2_" })[at - i];
+                const suffix = ([_]Bytes{ "1:", "2:", "3:" })[d - 1];
+                f.add(0.1, &.{ if (k == 0) "BSS" else "ESS", prefix, suffix, t.slice(i, i + d) });
+                f.add(0.1, &.{ if (k == 0) "BCS" else "ECS", prefix, suffix, t.cats[i .. i + d] });
+            }
+        }
+    }
+    var id = try std.mem.concat(l.a, u8, &.{ n.surface, "+", if (n.kind.len != 0) n.kind else n.spaced });
+    if (n.kind.len != 0) f.context(l, n, n.kind);
+    f.context(l, n, id);
+    if (n.kind.len != 0) {
+        f.add(1, &.{ "S:", n.kind });
+        f.salient(l, n, n.kind);
+    }
+    if (n.sandhi == .num) {
+        if (n.kind.len != 0) {
+            f.context(l, n, try std.mem.concat(l.a, u8, &.{ n.kind, "+S" }));
+            f.context(l, n, try std.mem.concat(l.a, u8, &.{ id, "+S" }));
+        }
+        const last = n.parts[n.parts.len - 1].pron;
+        const before = t.slice(n.begin -| 1, n.begin);
+        const next = t.slice(n.end, @min(n.end + 1, t.cp.len));
+        f.add(1, &.{"CNT_S_NUM"});
+        f.add(1, &.{ "CNT_S_NUM_S:", n.surface });
+        f.add(1, &.{ "CNT_S_NUM_PN:", last });
+        f.add(1, &.{ "CNT_S_NUM_L1+PN:", before, "+", last });
+        f.add(1, &.{ "CNT_S_NUM_PN+R1:", last, "+", next });
+        f.add(1, &.{ "CNT_S_NUM_L1+SPN+R1:", before, "+", n.surface, "/", last, "+", next });
+    } else if (n.sandhi == .suffix) {
+        const next = t.slice(n.end, @min(n.end + 1, t.cp.len));
+        f.add(1, &.{"CNT_S_SUF"});
+        f.add(1, &.{ "CNT_S_SUF_SP:", n.surface, "/", n.pron });
+        if (next.len > 0) f.add(1, &.{ "CNT_S_SUF_SP+R1:", n.surface, "/", n.pron, "+", next });
+        var longest: ?*Node = null;
+        for (l.pos[n.begin].ends.items) |p| {
+            if (std.mem.startsWith(u8, p.kind, "INTEGER") and (longest == null or p.begin < longest.?.begin)) longest = p;
+        }
+        if (longest) |num| {
+            const before = t.slice(num.begin -| 1, num.begin);
+            f.add(1, &.{ "CNT_S_SUF_L1+SP:", num.surface, "+", n.surface, "/", n.pron });
+            if (before.len != 0) {
+                f.add(1, &.{ "CNT_S_SUF_L2+SP:", before, "+", n.surface, "/", n.pron });
+                if (next.len != 0) f.add(1, &.{ "CNT_S_SUF_L2+SP+R1:", before, "+", n.surface, "/", n.pron, "+", next });
+            }
+        }
+    }
+    id[n.surface.len] = '/';
+    const identity = if (n.kind.len != 0) n.kind else if (n.parts.len == 1) id else try std.mem.concat(l.a, u8, &.{ n.surface, "/", n.pron });
+    const punct = t.cats[n.start] >= 'V' and t.cats[n.start] <= '\x60';
+    inline for (.{ true, false }) |left| {
+        const side = if (left) "LEFT" else "RIGHT";
+        const adjacent = if (left) l.pos[n.begin].ends.items else l.pos[n.end].starts.items;
+        var min: ?*Node = null;
+        var max: ?*Node = null;
+        for (adjacent) |other| {
+            if (other.kind.len == 0) continue;
+            const length = other.end - other.begin;
+            if (min == null or length < min.?.end - min.?.begin) min = other;
+            if (max == null or length > max.?.end - max.?.begin) max = other;
+        }
+        if (min) |short| {
+            const long = max.?;
+            const key = if (left) ":LS_" else ":RS_";
+            f.add(1, &.{ identity, key, "MIN:", short.kind });
+            f.add(0.5, &.{ identity, key, "MAX:", long.kind });
+            inline for (.{ short, long }, 0..) |other, j| {
+                const cp = if (left) t.slice(other.begin -| 1, other.begin) else t.slice(other.end, @min(other.end + 1, t.cp.len));
+                f.add(if (j == 0) 1 else 0.5, &.{ identity, key, if (j == 0) "MIN" else "MAX", if (left) "-1:" else "+1:", cp });
+            }
+        }
+        for (1..21) |distance| {
+            if (if (left) distance > n.begin else n.end + distance > t.cp.len) break;
+            const i = if (left) n.begin - distance else n.end + distance - 1;
+            if (!jp.letter(t.cats[i])) continue;
+            if (n.kind.len != 0 or punct or distance != 1) f.add(1, &.{ side, "_LETTER:", t.slice(i, i + 1), "/", identity });
+            f.add(1, &.{ side, "_LETTER_CATEGORY:", t.cats[i..][0..1], "/", identity });
+            break;
+        }
+    }
+    if (n.begin > 0 and n.end < l.last and (std.mem.eql(u8, n.surface, "-") or std.mem.eql(u8, n.surface, "・")) and jp.digit(t.cp[n.begin - 1]) and jp.digit(t.cp[l.skip(n.end)])) f.salient(l, n, identity);
+    return f.sum;
+}

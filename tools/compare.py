@@ -2,6 +2,7 @@
 
 import argparse
 import difflib
+import random
 import re
 import statistics
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 MODELS = ("readings", "prons", "tenji", "readings_pitch", "prons_pitch")
 CORPUS = [
     Path("test") / (name + ".txt")
-    for name in ("sentences", "mixed", "foreign", "edges")
+    for name in ("sentences", "mixed", "foreign", "edges", "parity", "upstream", "behavior")
 ]
 
 
@@ -42,6 +43,25 @@ def generated():
     for counter in "本個人時匹杯分円冊日月歳階羽回年":
         for n in numbers:
             yield f"{n}{counter}です。".encode()
+
+    # Nonsense words exercise the constrained G2P fallback more frequently
+    # than dictionary words. Keep a deterministic corpus for differential runs.
+    rng = random.Random(615)
+    for _ in range(400):
+        letters = rng.choices("abcdefghijklmnopqrstuvwxyz", k=rng.randint(5, 11))
+        yield "".join(letters).encode()
+
+    periods = ("", ":00", " AM", " PM", " UTC", " UTC+9", " UTC-4:30", " GMT", " JST", " PST")
+    for _ in range(75):
+        clock = f"{rng.randint(0,32)}:{rng.randrange(60):02}"
+        yield (clock + rng.choice(periods)).encode()
+        sep = rng.choice("/-.")
+        d, m, y = rng.randrange(1, 32), rng.randrange(1, 13), rng.randrange(1950, 2050)
+        yield f"{d}{sep}{m}{sep}{y}".encode()
+        symbol = rng.choice(("$", "¥", "€", "£", "USD ", "CHF "))
+        amount = str(rng.randint(0, 999))
+        suffix = rng.choice((".01", ".90", ".00", ".25", "M", " billion", "k", ".09"))
+        yield (symbol + amount + suffix).encode()
 
 
 def run(exe, model, data, repeat=0):
@@ -104,7 +124,7 @@ def main():
     parser.add_argument(
         "--extended",
         action="store_true",
-        help="add 932 generated sentences and counter cases",
+        help="add 1,557 generated sentences, numbers and foreign words",
     )
     parser.add_argument(
         "--record", action="store_true", help="update fixtures from the C++ oracle"

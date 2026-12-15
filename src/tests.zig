@@ -70,11 +70,11 @@ test "normalization, kana composition, whitespace and rewritten separators" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const t = try jp.Text.init(a, "  ＡＢＣ\tﾊﾟﾝ　 １ー２\n\n\nカ=ナ  ", false);
+    const t = try jp.Text.init(a, "  ＡＢＣ\tﾊﾟﾝ　 １ー２\n\n\nカ=ナ  ");
     try testing.expectEqualStrings("ABC パン 1-2\n\nカ・ナ", t.bytes);
     try testing.expectEqualStrings("パン", t.slice(4, 6));
-    try testing.expectError(error.InvalidUtf8, jp.Text.init(a, "\xff", false));
-    try testing.expectEqualStrings("", (try jp.Text.init(a, " \n\t", false)).bytes);
+    try testing.expectError(error.InvalidUtf8, jp.Text.init(a, "\xff"));
+    try testing.expectEqualStrings("", (try jp.Text.init(a, " \n\t")).bytes);
 }
 
 test "mora iterator groups contracted sounds and skips punctuation" {

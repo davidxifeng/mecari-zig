@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
 const jp = @import("text.zig");
+const Icu = @import("icu.zig");
 const Model = @import("root.zig").Model;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -27,6 +28,7 @@ pub const Node = struct {
     parts: []Part,
     kind: Bytes = "",
     sandhi: enum { none, num, suffix } = .none,
+    foreign_type: Bytes = "",
     inserted: bool = false,
     allowed_prev: std.ArrayList(*Node) = .empty,
     left: ?*Node = null,
@@ -36,22 +38,13 @@ pub const Node = struct {
     pub fn identity(n: *const Node) Bytes {
         return if (n.parts.len != 1 and n.kind.len != 0) n.kind else n.surface;
     }
-    pub fn geminate(n: *const Node) bool {
-        return std.mem.endsWith(u8, n.pron, "っ");
-    }
-    fn acceptsGeminate(n: *const Node) bool {
-        return switch (jp.first(n.pron)) {
-            'か'...'ぢ', 'っ'...'も', 'や', 'ゆ', 'よ', 'ら'...'ろ', 'わ'...'ゑ', 'ん', '∅' => true,
-            else => false,
-        };
-    }
 };
 const Position = struct {
     starts: std.ArrayList(*Node) = .empty,
     ends: std.ArrayList(*Node) = .empty,
     right: ?*Node = null,
     left: ?*Node = null,
-    allow_geminate: bool = true,
+    url: Bytes = "",
 };
 
 fn decode(a: Allocator, raw: Bytes) !Part {
@@ -80,19 +73,20 @@ pub const Lattice = struct {
     a: Allocator,
     model: *const Model,
     text: jp.Text,
+    icu: *?Icu,
     pos: []Position,
     last: usize,
     indicators: std.ArrayList(struct { at: usize, token: Bytes }) = .empty,
 
     scratch: std.ArrayList(u8) = .empty,
 
-    pub fn init(a: Allocator, model: *const Model, raw: Bytes) !Lattice {
-        const text = try jp.Text.init(a, raw, model.output == .tenji);
+    pub fn init(a: Allocator, model: *const Model, raw: Bytes, icu: *?Icu) !Lattice {
+        const text = try jp.Text.init(a, raw);
         const pos = try a.alloc(Position, text.cp.len + 1);
         @memset(pos, .{});
         var last = text.cp.len;
         while (last > 0 and text.cats[last - 1] == 'c') last -= 1;
-        return .{ .a = a, .model = model, .text = text, .pos = pos, .last = last };
+        return .{ .a = a, .model = model, .icu = icu, .text = text, .pos = pos, .last = last };
     }
     pub fn skip(l: *const Lattice, i: usize) usize {
         var j = i;
@@ -196,6 +190,7 @@ pub const Lattice = struct {
         _ = try l.single(i, end, "*", "");
     }
     pub fn populate(l: *Lattice) !void {
+        @import("foreign.zig").markUrls(l);
         try l.dictionary();
         try @import("numbers.zig").populateAll(l);
         if (std.mem.findScalar(u8, l.text.cats, 'S') != null or std.mem.findScalar(u8, l.text.cats, 'C') != null) {
@@ -221,7 +216,17 @@ pub const Lattice = struct {
             var end = start + 1;
             if (c >= 'ァ' and c <= 'ヺ' and !jp.small(c)) {
                 while (end < l.last and t.cp[end] >= 0x30a0 and t.cp[end] <= 0x30ff and t.cp[end] != '・') end += 1;
-            } else if (jp.digit(c) or t.cats[start] == 'A' or !t.valid(end)) {
+            } else if (t.cats[start] == 'A') {
+                // Apostrophes between Latin letters belong to the unknown word.
+                while (end < l.last) {
+                    const k = if (t.cp[end] == '\'') end + 1 else end;
+                    if (k >= l.last or t.cats[k] != 'A') break;
+                    if (jp.lowerUpper(t.cp[end - 1], t.cp[k])) break;
+                    end = k + 1;
+                }
+            } else if (t.cats[start] == 'O' or t.cats[start] == 'M' or t.cats[start] == 'E' or t.cats[start] == 'I' or t.cats[start] == 'H') {
+                end = t.scriptEnd(start);
+            } else if (jp.digit(c) or !t.valid(end)) {
                 while (end < l.last and !t.valid(end)) end += 1;
             } else {
                 i = end;
@@ -231,7 +236,7 @@ pub const Lattice = struct {
                 i = known.end;
                 continue;
             };
-            if (t.valid(i) and t.valid(end)) try l.unknown(i, end, l.pos[i].right == null);
+            if (t.valid(i) and t.valid(end)) try l.unknown(i, end, l.pos[i].right == null or (t.cats[start] == 'A' and std.mem.findScalar(u8, t.slice(start, end), '\'') != null));
             i = end;
         }
         // Complete gaps in both directions, including disconnected dictionary matches.
@@ -256,17 +261,12 @@ pub const Lattice = struct {
             }
         }
         try @import("counter.zig").apply(l);
-        for (l.pos[1..], 1..) |*p, j| {
-            if (jp.hira(t.cp[j - 1]) == 'っ') continue;
-            for (p.ends.items) |n| if (!n.geminate()) {
-                p.allow_geminate = false;
-                break;
-            };
-        }
     }
 
     pub fn bestPath(l: *Lattice) ![]*Node {
         if (l.last == 0) return &.{};
+        // The plain-text API skips the extra gemination restrictions used
+        // by the upstream annotation populator.
         const score = @import("features.zig").score;
         for (l.pos[0..l.last], 0..) |p, i| {
             for (p.starts.items) |n| {
@@ -274,7 +274,6 @@ pub const Lattice = struct {
                 for (p.ends.items) |q| {
                     if (n.left != null and n.left != q) continue;
                     if (((q.inserted and q.sandhi == .num) or (n.inserted and n.sandhi == .suffix)) and std.mem.findScalar(*Node, n.allowed_prev.items, q) == null) continue;
-                    if (!p.allow_geminate and q.geminate() and !n.acceptsGeminate()) continue;
                     if (q.best > best) {
                         best = q.best;
                         n.prev = q;
@@ -285,7 +284,6 @@ pub const Lattice = struct {
         }
         var last: ?*Node = null;
         for (l.pos[l.last].ends.items) |n| {
-            if (!l.pos[l.last].allow_geminate and n.geminate()) continue;
             if (last == null or n.best > last.?.best) last = n;
         }
         if (last == null or !std.math.isFinite(last.?.best)) return error.NoPath;

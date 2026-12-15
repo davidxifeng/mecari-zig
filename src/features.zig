@@ -7,6 +7,20 @@ const Node = lat.Node;
 const Index = @import("binary.zig").Index;
 const Bytes = []const u8;
 
+fn ratioBucket(num: usize, den: usize) Bytes {
+    if (num == den) return "1";
+    if (num * 6 <= den) return "(0, 1/6]";
+    if (num * 5 <= den) return "(1/6, 1/5]";
+    if (num * 4 <= den) return "(1/5, 1/4]";
+    if (num * 3 <= den) return "(1/4, 1/3]";
+    if (num * 2 <= den) return "(1/3, 1/2]";
+    if (num * 3 <= den * 2) return "(1/2, 2/3]";
+    if (num * 4 <= den * 3) return "(2/3, 3/4]";
+    if (num * 5 <= den * 4) return "(3/4, 4/5]";
+    if (num * 6 <= den * 5) return "(4/5, 5/6]";
+    return "(5/6, 1]";
+}
+
 const Adder = struct {
     index: *const Index,
     sum: f32 = 0,
@@ -18,6 +32,36 @@ const Adder = struct {
             len += p.len;
         }
         f.sum += weight * f.index.weight(f.key[0..len]);
+    }
+    fn foreign(f: *Adder, n: *const Node, url: Bytes) void {
+        const kind = n.foreign_type;
+        if (kind.len == 0) return;
+        f.add(1, &.{kind});
+        if (url.len > 0) f.add(0.5, &.{ kind, ":", url });
+        var count = [_]usize{ 0, 0 };
+        var longest = [_]usize{ 0, 0 };
+        var run = [_]usize{ 0, 0 };
+        for (n.surface) |c| {
+            if (c >= 128) {
+                run = .{ 0, 0 };
+                continue;
+            }
+            const k: usize = @intFromBool(std.mem.findScalar(u8, "AEIOUY", std.ascii.toUpper(c)) != null);
+            count[k] += 1;
+            run[1 - k] = 0;
+            run[k] += 1;
+            longest[k] = @max(longest[k], run[k]);
+        }
+        const buckets = [_]Bytes{ "0", "1", "2", "3", "4", "5", "6+" };
+        if (longest[0] > 0) f.add(1, &.{ kind, ":MAX_CONSECUTIVE_CONSONANTS:", if (longest[0] >= 4) ">=4" else buckets[longest[0]] });
+        if (longest[1] > 0) f.add(1, &.{ kind, ":MAX_CONSECUTIVE_VOWELS:", if (longest[1] >= 3) ">=3" else buckets[longest[1]] });
+        if (count[0] + count[1] != 0) {
+            const num = @min(count[0], count[1]);
+            const den = @max(count[0], count[1]);
+            const ratio: Bytes = if (count[1] == 0) "0" else if (count[0] == 0) "inf" else ratioBucket(num, den);
+            f.add(1, &.{ kind, ":VOWEL_TO_CONSONANT_RATIO:", if (num > 0 and count[1] > count[0]) "1 + " else "", ratio });
+        }
+        f.add(1, &.{ kind, ":LEN", buckets[@min(6, n.surface.len)] });
     }
     fn salient(f: *Adder, l: *const lat.Lattice, n: *const Node, id: Bytes) void {
         const items = l.indicators.items;
@@ -82,7 +126,10 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
         f.add(@floatCast(plen * 0.5), &.{"LRL"});
     }
     for ([2]usize{ n.begin, n.end }, 0..) |at, k| {
-        for (at -| 2..at + 1) |i| {
+        // Upstream compares the initial signed index to a uint32_t position.
+        // A negative start therefore skips the entire n-gram window.
+        if (at < 2) continue;
+        for (at - 2..at + 1) |i| {
             for (1..4) |d| {
                 if (i + d >= t.cp.len) break;
                 const prefix = ([_]Bytes{ "0_", "-1_", "-2_" })[at - i];
@@ -134,6 +181,16 @@ pub fn score(l: *lat.Lattice, n: *Node) !f32 {
     id[n.surface.len] = '/';
     const identity = if (n.kind.len != 0) n.kind else if (n.parts.len == 1) id else try std.mem.concat(l.a, u8, &.{ n.surface, "/", n.pron });
     const punct = t.cats[n.start] >= 'V' and t.cats[n.start] <= '\x60';
+    const url = l.pos[n.start].url;
+    f.foreign(n, url);
+    if (url.len > 0) {
+        f.add(0.5, &.{ n.surface, "/", n.spaced, ":", url });
+        if (n.kind.len > 0) {
+            f.add(0.5, &.{ n.kind, ":", url });
+            f.context(l, n, try std.mem.concat(l.a, u8, &.{ n.kind, "+", url }));
+            f.context(l, n, try std.mem.concat(l.a, u8, &.{ n.surface, "+", n.kind, "+", url }));
+        }
+    }
     inline for (.{ true, false }) |left| {
         const side = if (left) "LEFT" else "RIGHT";
         const adjacent = if (left) l.pos[n.begin].ends.items else l.pos[n.end].starts.items;

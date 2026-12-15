@@ -9,7 +9,7 @@ const Parts = std.ArrayList(Part);
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-fn part(pron: Bytes, spelling: Bytes, accent: u8) Part {
+pub fn part(pron: Bytes, spelling: Bytes, accent: u8) Part {
     const values = "\x00\x01\x02\x03\x04";
     return .{ .pron = pron, .spelling = spelling, .accents = values[accent..][0..1] };
 }
@@ -35,7 +35,7 @@ pub fn digitValue(cp: u21) ?u8 {
     };
 }
 
-fn cardinal(a: Allocator, digits: Bytes, reading: bool) !Parts {
+pub fn cardinal(a: Allocator, digits: Bytes, reading: bool) !Parts {
     var b: Parts = .empty;
     const hundreds = [_]Bytes{ "", "ひゃく", "にひゃく", "さんびゃく", "よんひゃく", "ごひゃく", "ろっぴゃく", "ななひゃく", "はっぴゃく", if (reading) "きゅうひゃく" else "きゅーひゃく" };
     const thousands = [_]Bytes{ "", "いっせん", "にせん", "さんぜん", "よんせん", "ごせん", "ろくせん", "ななせん", "はっせん", if (reading) "きゅうせん" else "きゅーせん" };
@@ -93,15 +93,6 @@ fn alternatives(l: *Lattice, i: usize, end: usize, parts: []Part, kind: Bytes, s
     }
 }
 
-fn yenParts(a: Allocator, number: []const Part) ![]Part {
-    const parts = try a.alloc(Part, number.len + 1);
-    @memcpy(parts[0..number.len], number);
-    const last = &parts[number.len - 1];
-    if (eq(u8, last.pron, "よん")) last.pron = "よ";
-    parts[number.len] = part("えん", "円", 1);
-    return parts;
-}
-
 fn unit(c: u21) ?u128 {
     return switch (c) {
         '十', '拾' => 10,
@@ -130,6 +121,9 @@ pub fn mixedValue(cps: []const u21) ?struct { value: u128, len: usize } {
             if (digits >= 10000000000000000000) return null;
             digits = digits * 10 + d;
             pending = true;
+        } else if (cp == ',' and pending and groupEnd(cps, len) != null) {
+            len += 1;
+            continue;
         } else if (unit(cp)) |u| {
             if (u < 10000) {
                 if (u >= small or digits > 9) break;
@@ -152,46 +146,6 @@ pub fn mixedValue(cps: []const u21) ?struct { value: u128, len: usize } {
     if (!any or value >= 100000000000000000000) return null;
     return .{ .value = value, .len = len };
 }
-fn addMoney(l: *Lattice, i: usize, end: usize, number: []const Part, kind: Bytes) !void {
-    if (l.model.output == .tenji) return;
-    const a = l.a;
-    const t = l.text;
-    if (end < l.last and t.cp[end] == '円') {
-        _ = try l.add(i, end + 1, try yenParts(a, number), kind);
-    }
-    const start = l.skip(i);
-    const dollar = part("どる", "ドル", 1);
-    const euro = Part{ .pron = "ゆーろ", .spelling = "ユーロ" };
-    if (start > 0) {
-        const c = t.cp[start - 1];
-        const suffix = switch (c) {
-            '¥', '￥' => part("えん", "円", 1),
-            '$' => dollar,
-            '€' => euro,
-            '£' => part("ぽんど", "ポンド", 1),
-            else => null,
-        };
-        if (suffix) |s| {
-            var j = start - 1;
-            while (j > 0 and t.cats[j - 1] == 'c') j -= 1;
-            const parts = try l.a.alloc(Part, number.len + 1);
-            @memcpy(parts[0..number.len], number);
-            const last = &parts[number.len - 1];
-            if (eq(u8, s.pron, "えん") and eq(u8, last.pron, "よん")) last.pron = "よ";
-            if (c == '£' and eq(u8, last.pron, "じゅー")) last.pron = "じゅっ";
-            parts[number.len] = s;
-            _ = try l.add(j, end, parts, kind);
-        }
-    }
-    inline for (.{ dollar, euro }) |suffix| {
-        if (std.mem.startsWith(u8, t.slice(end, l.last), suffix.spelling)) {
-            const parts = try a.alloc(Part, number.len + 1);
-            @memcpy(parts[0..number.len], number);
-            parts[number.len] = suffix;
-            _ = try l.add(i, end + suffix.spelling.len / 3, parts, kind);
-        }
-    }
-}
 fn addDigits(l: *Lattice, i: usize, end: usize, digits: Bytes, arabic: bool) !void {
     const a = l.a;
     const reading = l.model.output == .readings;
@@ -203,7 +157,7 @@ fn addDigits(l: *Lattice, i: usize, end: usize, digits: Bytes, arabic: bool) !vo
             };
         }
         _ = try l.add(i, end, b.items, if (end - l.skip(i) == 1) "INTEGER_OR_DIGIT" else "INTEGER");
-        try addMoney(l, i, end, b.items, "MONEY");
+        try @import("money.zig").populate(l, i, end, b.items, digits, "", false);
     }
     const has_zero = std.mem.findScalar(u8, digits, '0') != null;
     for (0..3) |variant| {
@@ -211,7 +165,7 @@ fn addDigits(l: *Lattice, i: usize, end: usize, digits: Bytes, arabic: bool) !vo
         if (variant > 0 and !has_zero) continue;
         const parts = try a.alloc(Part, digits.len);
         for (parts, digits) |*p, c| {
-            p.* = if (c != '0' or variant == 0) digit(c - '0', l.model.output != .prons, true) else if (variant == 1) part(if (l.model.output == .prons) "れー" else "れい", "零", 1) else part("まる", "丸", 0);
+            p.* = if (c != '0' or variant == 0) digit(c - '0', reading, true) else if (variant == 1) part(if (l.model.output == .prons) "れー" else "れい", "零", 1) else part("まる", "丸", 0);
         }
         try alternatives(l, i, end, parts, ([_]Bytes{ "DIGITS", "DIGITS_ZERO_REI", "DIGITS_ZERO_MARU" })[variant], ([_]Bytes{ "DIGITS_S", "DIGITS_ZERO_REI_S", "DIGITS_ZERO_MARU_S" })[variant]);
     }
@@ -224,10 +178,13 @@ fn addDigits(l: *Lattice, i: usize, end: usize, digits: Bytes, arabic: bool) !vo
     }
 }
 
-fn decimal(l: *Lattice, i: usize, end: usize, whole: Bytes, frac: Bytes) !usize {
+pub fn decimalParts(l: *Lattice, whole: Bytes, frac: Bytes) !Parts {
     const a = l.a;
     const reading = l.model.output == .readings;
     var b = try cardinal(a, whole, reading);
+    if (l.model.output == .tenji) for (b.items) |*p| {
+        if (eq(u8, p.pron, "きゅー")) p.pron = "きゅう";
+    };
     const last = &b.items[b.items.len - 1];
     const zero = part(if (l.model.output == .prons) "れー" else "れい", "零", 1);
     const use_rei = eq(u8, last.pron, "ぜろ");
@@ -236,52 +193,82 @@ fn decimal(l: *Lattice, i: usize, end: usize, whole: Bytes, frac: Bytes) !usize 
     if (eq(u8, last.pron, "いち") or eq(u8, last.pron, "はち") or eq(u8, last.spelling, "十")) last.pron = try std.mem.concat(a, u8, &.{ last.pron[0 .. last.pron.len - 3], "っ" });
     try b.append(a, part("てん", "点", 0));
     for (frac) |c| try b.append(a, if (c == '0' and use_rei) zero else digit(c - '0', l.model.output != .prons, frac.len > 1));
+    return b;
+}
+fn decimal(l: *Lattice, i: usize, end: usize, whole: Bytes, frac: Bytes) !usize {
+    const a = l.a;
+    const reading = l.model.output == .readings;
+    var b = try decimalParts(l, whole, frac);
     var stop = end;
     if (l.model.output != .tenji and end < l.last) {
         if (unit(l.text.cp[end])) |u| {
-            if (u >= 10000) {
-                const p = &b.items[b.items.len - 1];
-                if (eq(u8, p.pron, "にー") or eq(u8, p.pron, "ごー")) p.pron = p.pron[0..3];
-                const group = try cardinal(a, try std.fmt.allocPrint(a, "{d}", .{u}), reading);
-                try b.append(a, group.items[group.items.len - 1]);
-                stop += 1;
+            if (u >= 100) {
+                const next = if (end + 1 < l.last) unit(l.text.cp[end + 1]) orelse 0 else 0;
+                const exponent: usize = if (u == 100 and next == 10000) 6 else if (u == 1000 and next == 10000) 7 else 0;
+                if (exponent != 0) {
+                    if (try @import("money.zig").scaled(l, whole, frac, exponent)) |scaled| {
+                        b = try Parts.initCapacity(a, scaled.len);
+                        b.appendSliceAssumeCapacity(scaled);
+                        stop += 2;
+                    }
+                } else {
+                    const p = &b.items[b.items.len - 1];
+                    const d = frac[frac.len - 1] - '0';
+                    if (eq(u8, p.pron, "にー") or eq(u8, p.pron, "ごー")) p.pron = p.pron[0..3];
+                    if (u == 1000 and d == 1) {
+                        p.* = part("いっせん", "一千", 3);
+                    } else if ((u == 100 and (d == 3 or d == 6 or d == 8)) or (u == 1000 and (d == 3 or d == 8))) {
+                        p.* = (try cardinal(a, try std.fmt.allocPrint(a, "{d}", .{u * d}), reading)).items[0];
+                    } else {
+                        try b.append(a, switch (u) {
+                            100 => part("ひゃく", "百", 2),
+                            1000 => part("せん", "千", 1),
+                            10000 => part("まん", "万", 1),
+                            100000000 => part("おく", "億", 0),
+                            1000000000000 => part(if (reading) "ちょう" else "ちょー", "兆", 0),
+                            10000000000000000 => part(if (reading) "けい" else "けー", "京", 1),
+                            else => unreachable,
+                        });
+                    }
+                    stop += 1;
+                }
             }
-        }
-        if (l.text.cp[end] == '円' and frac.len <= 2) {
-            const main = try cardinal(a, whole, reading);
-            var money: Parts = .empty;
-            try money.appendSlice(a, try yenParts(a, main.items));
-            const sub = try cardinal(a, if (frac.len == 2) frac else try std.mem.concat(a, u8, &.{ frac, "0" }), reading);
-            const tail = &sub.items[sub.items.len - 1];
-            if (eq(u8, tail.pron, "いち") or eq(u8, tail.pron, "はち") or eq(u8, tail.spelling, "十"))
-                tail.pron = try std.mem.concat(a, u8, &.{ tail.pron[0 .. tail.pron.len - 3], "っ" });
-            try money.appendSlice(a, sub.items);
-            try money.append(a, part("せん", "銭", 1));
-            _ = try l.add(i, end + 1, money.items, "MONEY");
         }
     }
     try alternatives(l, i, stop, b.items, "DECIMAL", "DECIMAL_S");
-    try addMoney(l, i, stop, b.items, "MONEY_AS_DECIMAL");
+    try @import("money.zig").populate(l, i, stop, b.items, whole, frac, end != stop);
     return stop;
 }
-const Span = struct {
+pub const Span = struct {
     begin: usize,
     start: usize,
     end: usize,
     digits: Bytes,
-    fn value(s: Span) usize {
+    decimal: bool = false,
+    arabic: bool = true,
+
+    fn asYear(s: Span) bool {
+        return s.digits.len >= 2 and s.digits.len <= 4 and (s.digits[0] != '0' or (s.digits.len == 2 and s.digits[1] != '0'));
+    }
+    fn simple(s: Span) bool {
+        return s.arabic and !s.decimal and s.digits.len <= 20 and (s.digits.len == 1 or s.digits[0] != '0');
+    }
+    pub fn value(s: Span) usize {
         return std.fmt.parseInt(usize, s.digits, 10) catch std.math.maxInt(usize);
     }
 };
-fn date(l: *Lattice, year: ?Span, month: Span, day: Span) !void {
+fn date(l: *Lattice, year: ?Span, month: Span, maybe_day: ?Span, era: ?Part, kind: Bytes) !void {
     const mm = month.value();
+    const day = maybe_day orelse month;
     const dd = day.value();
     if (mm < 1 or mm > 12 or dd < 1 or dd > 31) return;
     const read = l.model.output == .readings;
     const a = l.a;
+    if (month.digits.len > 2 or day.digits.len > 2) return;
     var b: Parts = .empty;
     if (year) |y| {
-        b = try cardinal(a, y.digits, read);
+        if (era) |e| try b.append(a, e);
+        try b.appendSlice(a, (try cardinal(a, y.digits, read)).items);
         if (y.value() % 10 == 4) b.items[b.items.len - 1] = part("よ", "", 1);
         try b.append(a, part("ねん", "年", 0));
     }
@@ -295,7 +282,7 @@ fn date(l: *Lattice, year: ?Span, month: Span, day: Span) !void {
     };
     try b.appendSlice(a, m.items);
     try b.append(a, part("がつ", "月", 0));
-    switch (dd) {
+    if (maybe_day != null) switch (dd) {
         1 => try b.append(a, part("ついたち", "一日", 4)),
         20 => try b.append(a, part("はつか", "二十日", 0)),
         2...10 => {
@@ -316,75 +303,190 @@ fn date(l: *Lattice, year: ?Span, month: Span, day: Span) !void {
             try b.appendSlice(a, d.items);
             try b.append(a, part(if (dd % 10 == 4) "か" else "にち", "日", 0));
         },
+    };
+    const y = year orelse month;
+    var begin = @min(y.begin, month.begin, day.begin);
+    if (era != null) {
+        begin = y.start - 1;
+        while (begin > 0 and l.text.cats[begin - 1] == 'c') begin -= 1;
     }
-    _ = try l.add(if (year) |y| y.begin else month.begin, day.end, b.items, if (year != null) "DATE_YMD" else "DATE_MD");
+    _ = try l.add(begin, @max(y.end, month.end, day.end), b.items, kind);
 }
-fn compound(l: *Lattice, spans: []const Span) !void {
+fn regnalEra(l: *Lattice, year: Span) ?Part {
+    if (year.digits.len > 2 or year.start == 0) return null;
+    const c = l.text.cp[year.start - 1];
+    if (c < 128 and year.start >= 2 and (l.text.cats[year.start - 2] == 'A' or jp.digit(l.text.cp[year.start - 2]))) return null;
+    const read = l.model.output == .readings;
+    return switch (c) {
+        '明', 'm', 'M' => part(if (read) "めいじ" else "めーじ", "明治", 1),
+        '大', 't', 'T' => part(if (read) "たいしょう" else "たいしょー", "大正", 0),
+        '昭', 's', 'S' => part(if (read) "しょうわ" else "しょーわ", "昭和", 0),
+        '平', 'h', 'H' => part(if (read) "へいせい" else "へーせー", "平成", 1),
+        '令', 'r', 'R' => part(if (read) "れいわ" else "れーわ", "令和", 1),
+        else => null,
+    };
+}
+fn blocked(sep: u21, c: u21) bool {
+    return c == sep or c == '/' or c == ':';
+}
+fn dates(l: *Lattice, spans: []const Span) !void {
+    const left = spans[0];
+    const right = spans[1];
+    if (right.start != left.end + 1) return;
+    const cp = l.text.cp;
+    const sep = cp[left.end];
+    if (sep != '/' and sep != '-' and sep != '.') return;
+    if (left.start >= 2 and blocked(sep, cp[left.start - 1]) and jp.digit(cp[left.start - 2])) return;
+    if (right.end + 1 < l.last and blocked(sep, cp[right.end]) and jp.digit(cp[right.end + 1])) {
+        if (spans.len < 3 or cp[right.end] != sep or spans[2].start != right.end + 1) return;
+        const third = spans[2];
+        if (third.end + 1 < l.last and blocked(sep, cp[third.end]) and jp.digit(cp[third.end + 1])) return;
+        const era = regnalEra(l, left);
+        if (era == null and left.digits.len + right.digits.len + third.digits.len == 3) return;
+        if (era != null and sep != '/') try date(l, left, right, third, era, "DATE_RYMD");
+        if (left.asYear()) try date(l, left, right, third, null, "DATE_YMD");
+        if (third.asYear()) {
+            try date(l, third, right, left, null, "DATE_DMY");
+            try date(l, third, left, right, null, "DATE_MDY");
+        }
+    } else {
+        try date(l, null, left, right, null, "DATE_MD");
+        if (left.digits.len == 1 and right.digits.len == 1) return;
+        try date(l, null, right, left, null, "DATE_DM");
+        if (right.asYear()) try date(l, right, left, null, null, "DATE_MY");
+        if (left.asYear() and left.digits.len > 2) try date(l, left, right, null, null, "DATE_YM");
+    }
+}
+fn fraction(l: *Lattice, begin: usize, end: usize, whole: ?Span, num: Bytes, den: Bytes) !void {
     const a = l.a;
     const read = l.model.output == .readings;
+    var b: Parts = .empty;
+    if (whole) |w| {
+        b = try cardinal(a, w.digits, read);
+        try b.append(a, part("と", "", 0));
+    }
+    try b.appendSlice(a, (try cardinal(a, den, read)).items);
+    try b.append(a, part("ぶん", "分", 0));
+    try b.append(a, part("の", "", 0));
+    try b.appendSlice(a, (try cardinal(a, num, read)).items);
+    _ = try l.add(if (whole) |w| w.begin else begin, end, b.items, "FRACTION");
+}
+fn ratioSep(c: u21) bool {
+    return c == ':' or c == '∶' or c == '-';
+}
+fn slash(c: u21) bool {
+    return c == '/' or c == '⁄';
+}
+fn basePrefixed(l: *Lattice, left: Span) !void {
+    const t = l.text;
+    if (!left.simple() or !eq(u8, left.digits, "0") or left.end + 1 >= l.last) return;
+    if (left.start > 0 and std.ascii.isAlphanumeric(t.bytes[t.offsets[left.start] - 1])) return;
+    const base: u8 = switch (t.cp[left.end]) {
+        'x' => 16,
+        'o' => 8,
+        'b' => 2,
+        else => return,
+    };
+    var end = left.end + 1;
+    while (end < l.last and std.ascii.isAlphanumeric(t.bytes[t.offsets[end]])) end += 1;
+    if (end == left.end + 1) return;
+    const read = l.model.output == .readings;
+    var b: Parts = .empty;
+    try b.append(l.a, switch (base) {
+        2 => part("に", "二", 0),
+        8 => part("はっ", "八", 0),
+        else => part(if (read) "じゅうろく" else "じゅーろく", "十六", 0),
+    });
+    try b.append(l.a, part(if (read) "しんすう" else "しんすー", "進数", 0));
+    const raw = t.slice(left.end + 1, end);
+    for (raw, 0..) |c, k| {
+        const d = std.fmt.charToDigit(c, base) catch return;
+        try b.append(l.a, if (d < 10) digit(d, read, true) else part(@import("foreign.zig").letters[d - 10], raw[k..][0..1], 1));
+    }
+    _ = try l.add(left.begin, end, b.items, "BASE_PREFIXED_DIGITS");
+}
+fn compound(l: *Lattice, spans: []const Span) !void {
+    const t = l.text;
+    const a = l.a;
+    const read = l.model.output == .readings;
+    var cursor: usize = 0;
+    for (t.cp[0..l.last], 0..) |c, k| {
+        const frac: Bytes = switch (c) {
+            '¼' => "14",
+            '½' => "12",
+            '¾' => "34",
+            '⅐' => "17",
+            '⅑' => "19",
+            '⅒' => "110",
+            '⅓' => "13",
+            '⅔' => "23",
+            '⅕' => "15",
+            '⅖' => "25",
+            '⅗' => "35",
+            '⅘' => "45",
+            '⅙' => "16",
+            '⅚' => "56",
+            '⅛' => "18",
+            '⅜' => "38",
+            '⅝' => "58",
+            '⅞' => "78",
+            '↉' => "03",
+            else => continue,
+        };
+        while (cursor < spans.len and spans[cursor].end <= k) cursor += 1;
+        var begin = k;
+        while (begin > 0 and t.cats[begin - 1] == 'c') begin -= 1;
+        const whole = if (cursor > 0 and spans[cursor - 1].end == begin and spans[cursor - 1].simple()) spans[cursor - 1] else null;
+        try fraction(l, begin, k + 1, whole, frac[0..1], frac[1..]);
+    }
     for (spans, 0..) |left, j| {
-        if (j + 1 >= spans.len or left.digits.len > 20) continue;
+        try basePrefixed(l, left);
+        if (j + 1 == spans.len) break;
         const right = spans[j + 1];
-        if (right.start != left.end + 1 or right.digits.len > 20) continue;
-        const sep = l.text.cp[left.end];
-        if (sep == '/' or sep == '-' or sep == '.') {
-            if (j + 2 < spans.len and left.digits.len == 4 and spans[j + 2].start == right.end + 1 and l.text.cp[right.end] == sep)
-                try date(l, left, right, spans[j + 2]);
-            if (sep == '/' and right.value() != 0) {
-                if (left.digits.len <= 2 and right.digits.len <= 2) try date(l, null, left, right);
-                var b = try cardinal(a, right.digits, read);
-                try b.append(a, part("ぶん", "分", 0));
-                try b.append(a, part("の", "", 0));
-                try b.appendSlice(a, (try cardinal(a, left.digits, read)).items);
-                _ = try l.add(left.begin, right.end, b.items, "FRACTION");
-            }
-        }
-        if (sep == ':') {
+        try dates(l, spans[j..]);
+        if (right.start == left.end + 1 and t.cp[left.end] == ':') try @import("time.zig").populate(l, spans[j..]);
+        if (!left.simple() or !right.simple()) continue;
+        const sep = if (right.start == left.end + 1) t.cp[left.end] else if (right.start == left.end + 3 and t.cp[left.end] == ' ' and t.cp[right.start - 1] == ' ') t.cp[left.end + 1] else continue;
+        const prev = if (left.begin == 0) 0 else t.cp[left.begin - 1];
+        const stop = l.skip(right.end);
+        const next = if (stop >= l.last) 0 else t.cp[stop];
+        if (slash(sep) and !slash(prev) and !slash(next)) {
+            const whole = if (j > 0 and spans[j - 1].simple() and spans[j - 1].end == left.begin and (spans[j - 1].start == 0 or !slash(t.cp[spans[j - 1].start - 1]))) spans[j - 1] else null;
+            try fraction(l, left.begin, right.end, whole, left.digits, right.digits);
+        } else if (ratioSep(sep) and !ratioSep(prev) and !ratioSep(next) and !(next == '.' and stop + 1 < l.last and jp.digit(t.cp[stop + 1]))) {
             var b = try cardinal(a, left.digits, read);
+            const tail = &b.items[b.items.len - 1];
+            if (eq(u8, tail.pron, "いち")) tail.pron = "いっ";
+            if (eq(u8, tail.pron, "じゅー")) tail.pron = "じゅっ";
+            const zero = part(if (read) "れい" else "れー", "零", 1);
+            if (left.digits[0] == '0') tail.* = zero;
             try b.append(a, part("たい", "対", 1));
             try b.appendSlice(a, (try cardinal(a, right.digits, read)).items);
+            if (right.digits[0] == '0') b.items[b.items.len - 1] = zero;
             _ = try l.add(left.begin, right.end, b.items, "RATIO");
-            const h = left.value();
-            const m = right.value();
-            if (h > 32 or m > 60 or right.digits.len != 2) continue;
-            var time = try cardinal(a, left.digits, read);
-            const hour = &time.items[time.items.len - 1];
-            if (h == 0) hour.* = part(if (read) "れい" else "れー", "零", 1) else hour.* = switch (h % 10) {
-                4 => part("よ", "四", 0),
-                7 => part("しち", "七", 1),
-                9 => part("く", "九", 0),
-                else => hour.*,
-            };
-            try time.append(a, part("じ", "時", 0));
-            if (m != 0) {
-                const mins = try cardinal(a, right.digits, read);
-                const last = &mins.items[mins.items.len - 1];
-                last.* = switch (m % 10) {
-                    0 => part("じゅっ", "十", 0),
-                    1 => part("いっ", "一", 1),
-                    6 => part("ろっ", "六", 1),
-                    8 => part("はっ", "八", 1),
-                    else => last.*,
-                };
-                try time.appendSlice(a, mins.items);
-                try time.append(a, part(switch (m % 10) {
-                    0, 1, 3, 4, 6, 8 => "ぷん",
-                    else => "ふん",
-                }, "分", 0));
-            }
-            var stop = right.end;
-            if (j + 2 < spans.len) {
-                const sec = spans[j + 2];
-                if (sec.start == stop + 1 and l.text.cp[stop] == ':' and sec.digits.len == 2 and sec.value() <= 60) {
-                    try time.appendSlice(a, (try cardinal(a, sec.digits, read)).items);
-                    try time.append(a, part(if (read) "びょう" else "びょー", "秒", 1));
-                    stop = sec.end;
-                }
-            }
-            _ = try l.add(left.begin, stop, time.items, "TIME_OF_DAY_24");
         }
     }
 }
+
+fn groupEnd(cp: []const u21, sep: usize) ?usize {
+    var end = sep + 1;
+    while (end < cp.len and end <= sep + 5 and jp.digit(cp[end])) end += 1;
+    if (end - sep != 4 and end - sep != 5) return null;
+    return end;
+}
+fn years(l: *Lattice, span: Span) !void {
+    if (span.digits.len % 4 != 0 or span.digits.len < 8 or l.model.output == .tenji) return;
+    var b: Parts = .empty;
+    var k: usize = 0;
+    while (k < span.digits.len) : (k += 4) {
+        if (span.digits[k] != '1' and span.digits[k] != '2') return;
+        if (k != 0) try b.append(l.a, .{ .pron = "sil-s" });
+        const year = try cardinal(l.a, span.digits[k .. k + 4], l.model.output == .readings);
+        try b.appendSlice(l.a, year.items);
+    }
+    _ = try l.add(span.begin, span.end, b.items, "YEARS_LIST");
+}
+
 pub fn populateAll(l: *Lattice) !void {
     const t = l.text;
     var i: usize = 0;
@@ -393,10 +495,16 @@ pub fn populateAll(l: *Lattice) !void {
         const start = l.skip(i);
         if (l.model.output != .tenji) if (mixedValue(t.cp[start..l.last])) |mixed| {
             const digits = try std.fmt.allocPrint(l.a, "{d}", .{mixed.value});
-            const parts = try cardinal(l.a, digits, l.model.output == .readings);
             const end = start + mixed.len;
+            if (end + 1 < l.last and t.cp[end] == '.' and jp.digit(t.cp[end + 1])) {
+                var stop = end + 2;
+                while (stop < l.last and jp.digit(t.cp[stop])) stop += 1;
+                i = try decimal(l, i, stop, digits, t.slice(end + 1, stop));
+                continue;
+            }
+            const parts = try cardinal(l.a, digits, l.model.output == .readings);
             _ = try l.add(i, end, parts.items, "INTEGER");
-            try addMoney(l, i, end, parts.items, "MONEY");
+            try @import("money.zig").populate(l, i, end, parts.items, digits, "", false);
             i = end;
             continue;
         };
@@ -407,8 +515,14 @@ pub fn populateAll(l: *Lattice) !void {
         }
         var end = start;
         var digits: std.ArrayList(u8) = .empty;
+        var separator: u21 = 0;
         while (end < l.last) {
-            if (arabic and t.cp[end] == ',' and end + 3 < l.last and jp.digit(t.cp[end + 1]) and jp.digit(t.cp[end + 2]) and jp.digit(t.cp[end + 3]) and (end + 4 == l.last or !jp.digit(t.cp[end + 4]))) {
+            const c = t.cp[end];
+            if (arabic and (c == ',' or c == '、') and t.cp[start] != '0' and
+                (if (separator == 0) end - start <= 4 else separator == c) and groupEnd(t.cp, end) != null and
+                (start == 0 or (t.cp[start - 1] != c and unit(t.cp[start - 1]) == null)))
+            {
+                separator = c;
                 end += 1;
                 continue;
             }
@@ -417,20 +531,37 @@ pub fn populateAll(l: *Lattice) !void {
             try digits.append(l.a, d + '0');
             end += 1;
         }
-        if (arabic and end + 1 < l.last and t.cp[end] == '.' and jp.digit(t.cp[end + 1]) and digits.items.len <= 20) {
-            var stop = end + 2;
-            while (stop < l.last and jp.digit(t.cp[stop])) stop += 1;
-            i = try decimal(l, i, stop, digits.items, t.slice(end + 1, stop));
-            continue;
+        const span = Span{ .begin = i, .start = start, .end = end, .digits = digits.items, .arabic = arabic };
+        if (digits.items.len <= 20 and (digits.items.len == 1 or digits.items[0] != '0') and end + 1 < l.last and
+            (t.cp[end] == '.' or t.cp[end] == '・') and (start == 0 or t.cp[start - 1] != t.cp[end]) and digitValue(t.cp[end + 1]) != null)
+        {
+            const decimal_arabic = jp.digit(t.cp[end + 1]);
+            var stop = end + 1;
+            var frac: std.ArrayList(u8) = .empty;
+            while (stop < l.last and jp.digit(t.cp[stop]) == decimal_arabic) : (stop += 1) {
+                const d = digitValue(t.cp[stop]) orelse break;
+                try frac.append(l.a, d + '0');
+            }
+            const valid_dot = t.cp[end] == '.' or !decimal_arabic or (stop < l.last and t.cp[stop] == '%');
+            const repeated = stop + 1 < l.last and t.cp[stop] == t.cp[end] and digitValue(t.cp[stop + 1]) != null;
+            if (valid_dot and !repeated and (decimal_arabic or l.model.output != .tenji)) {
+                var integer = span;
+                integer.decimal = true;
+                try spans.append(l.a, integer);
+                try spans.append(l.a, .{ .begin = end + 1, .start = end + 1, .end = stop, .digits = frac.items, .decimal = true, .arabic = decimal_arabic });
+                i = try decimal(l, i, stop, digits.items, frac.items);
+                continue;
+            }
         }
         try addDigits(l, i, end, digits.items, arabic);
-        try spans.append(l.a, .{ .begin = i, .start = start, .end = end, .digits = digits.items });
+        if (separator == '、') try years(l, span);
+        try spans.append(l.a, span);
         i = end;
     }
     if (l.model.output != .tenji) try compound(l, spans.items);
 }
 
-test "grouped cardinals and yen have distinct final readings" {
+test "grouped cardinals and length limit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -438,9 +569,5 @@ test "grouped cardinals and yen have distinct final readings" {
     const expected = [_]Bytes{ "じゅう", "に", "まん", "さんぜん", "よん" };
     try std.testing.expectEqual(expected.len, b.items.len);
     for (expected, b.items) |sound, p| try std.testing.expectEqualStrings(sound, p.pron);
-    const amount = try yenParts(a, b.items);
-    try std.testing.expectEqualStrings("よ", amount[4].pron);
-    try std.testing.expectEqualStrings("えん", amount[5].pron);
-    try std.testing.expectEqualStrings("よん", b.items[4].pron);
     try std.testing.expectError(error.NumberTooLong, cardinal(a, "123456789012345678901", false));
 }

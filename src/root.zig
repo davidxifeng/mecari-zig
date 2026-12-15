@@ -24,6 +24,8 @@ pub const Model = struct {
     weights: bin.Index,
     pitch: ?bin.Index,
     counters: bin.Table,
+    zones: @import("time.zig").Zones,
+    money: @import("money.zig").Data,
     foreign: ?@import("foreign.zig").Converter,
 
     /// Borrow the model bytes. They must remain valid until deinit.
@@ -80,6 +82,8 @@ pub const Model = struct {
             .pitch = pitch,
             .foreign = if (try pop.field(7) != null) try @import("foreign.zig").Converter.init(a, try pop.nested(7)) else null,
             .counters = try pop.nested(1),
+            .zones = try @import("time.zig").Zones.init(a, try pop.nested(4)),
+            .money = try @import("money.zig").Data.init(a, try pop.nested(3)),
             .output = @fromBackingInt(@intCast(kind)),
             .words = words,
             .readings = try Trie.init(a, try readings.bytes(0)),
@@ -124,11 +128,15 @@ pub const Analyzer = struct {
     model: *const Model,
     arena: std.heap.ArenaAllocator,
 
+    // An ICU transliterator is mutable. Keep it private to this analyzer.
+    icu: ?@import("icu.zig") = null,
+
     pub fn init(allocator: Allocator, model: *const Model) Analyzer {
         return .{ .model = model, .arena = std.heap.ArenaAllocator.init(allocator) };
     }
 
     pub fn deinit(self: *Analyzer) void {
+        if (self.icu) |*icu| icu.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -137,7 +145,7 @@ pub const Analyzer = struct {
     pub fn analyze(self: *Analyzer, input: Bytes) !Result {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
-        var lattice = try lat.Lattice.init(a, self.model, input);
+        var lattice = try lat.Lattice.init(a, self.model, input, &self.icu);
         try lattice.populate();
         const path = try lattice.bestPath();
         const tokens = try a.alloc(Token, path.len);
@@ -165,4 +173,5 @@ test {
     _ = @import("tests.zig");
     _ = @import("numbers.zig");
     _ = @import("foreign.zig");
+    _ = @import("romaji.zig");
 }

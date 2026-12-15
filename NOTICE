@@ -3,8 +3,8 @@ mecari-zig
 This is an independent Zig port of the inference components of Mecari,
 with changes to the public API, memory management, bit indexes, Unicode
 tables, feature lookup, and lattice traversal. The original work,
-hiragana_to_romaji.tsv, tlds.txt, test/upstream.txt and the example pairs
-in src/romaji_cases.tsv are from Google Mecari at revision
+hiragana_to_romaji.tsv, tlds.txt and the romanization examples
+are from Google Mecari at revision
 8c688b865ea15adec1c7d8a7454d5dee6aa8ea95.
 https://github.com/google/mecari
 

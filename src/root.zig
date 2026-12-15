@@ -114,7 +114,7 @@ pub const Token = struct {
     surface: Bytes,
     pronunciation: Bytes,
     parts: []const Part,
-    /// Semiotic feature such as MONEY or DATE_YMD, when applicable.
+    /// Semiotic class such as INTEGER, MONEY or DATE_YMD, when applicable.
     kind: ?Bytes,
 };
 
@@ -172,6 +172,8 @@ pub const Analyzer = struct {
 test {
     _ = @import("tests.zig");
     _ = @import("numbers.zig");
+    _ = @import("numeric_spans.zig");
     _ = @import("foreign.zig");
+    _ = @import("url.zig");
     _ = @import("romaji.zig");
 }

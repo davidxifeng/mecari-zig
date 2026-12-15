@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
 const jp = @import("text.zig");
+const url = @import("url.zig");
 const Icu = @import("icu.zig");
 const Model = @import("root.zig").Model;
 const Allocator = std.mem.Allocator;
@@ -29,11 +30,17 @@ pub const Node = struct {
     kind: Bytes = "",
     sandhi: enum { none, num, suffix } = .none,
     foreign_type: Bytes = "",
-    inserted: bool = false,
+    marked: bool = false,
+    reachable: bool = false,
+    score: f32 = 0,
     allowed_prev: std.ArrayList(*Node) = .empty,
-    left: ?*Node = null,
     prev: ?*Node = null,
     best: f32 = -std.math.inf(f32),
+
+    pub fn constrain(n: *Node, a: Allocator, predecessor: *Node) !void {
+        if (std.mem.findScalar(*Node, n.allowed_prev.items, predecessor) == null)
+            try n.allowed_prev.append(a, predecessor);
+    }
 
     pub fn identity(n: *const Node) Bytes {
         return if (n.parts.len != 1 and n.kind.len != 0) n.kind else n.surface;
@@ -44,7 +51,11 @@ const Position = struct {
     ends: std.ArrayList(*Node) = .empty,
     right: ?*Node = null,
     left: ?*Node = null,
-    url: Bytes = "",
+    preceding_letter: ?usize = null,
+    following_letter: ?usize = null,
+    url: url.Kind = .NONE,
+    ambiguous: bool = false,
+    valid: bool = true,
 };
 
 fn decode(a: Allocator, raw: Bytes) !Part {
@@ -76,12 +87,12 @@ pub const Lattice = struct {
     icu: *?Icu,
     pos: []Position,
     last: usize,
-    indicators: std.ArrayList(struct { at: usize, token: Bytes }) = .empty,
+    indicators: std.ArrayList(struct { indices: std.ArrayList(usize), token: Bytes }) = .empty,
 
     scratch: std.ArrayList(u8) = .empty,
 
     pub fn init(a: Allocator, model: *const Model, raw: Bytes, icu: *?Icu) !Lattice {
-        const text = try jp.Text.init(a, raw);
+        const text = try jp.Text.init(a, raw, icu);
         const pos = try a.alloc(Position, text.cp.len + 1);
         @memset(pos, .{});
         var last = text.cp.len;
@@ -96,7 +107,6 @@ pub const Lattice = struct {
     pub fn add(l: *Lattice, i: usize, end: usize, parts: []Part, kind: Bytes) !*Node {
         const a = l.a;
         const start = l.skip(i);
-        const node = try a.create(Node);
         var pron = parts[0].pron;
         var spaced = pron;
         if (parts.len > 1) {
@@ -106,15 +116,18 @@ pub const Lattice = struct {
             spaced = try std.mem.join(a, " ", sounds);
         }
         if (kind.len > 0) {
+            var found: ?*Node = null;
             for (l.pos[i].starts.items) |prev| {
                 if (prev.end == end and prev.kind.len == 0 and eq(u8, prev.pron, pron)) {
                     prev.kind = kind;
                     prev.parts = parts;
                     prev.spaced = spaced;
-                    return prev;
+                    found = prev;
                 }
             }
+            if (found) |prev| return prev;
         }
+        const node = try a.create(Node);
         node.* = .{ .begin = i, .start = start, .end = end, .surface = l.text.slice(start, end), .pron = pron, .parts = parts, .spaced = spaced, .kind = kind };
         try l.pos[i].starts.append(a, node);
         try l.pos[end].ends.append(a, node);
@@ -128,8 +141,16 @@ pub const Lattice = struct {
         return l.add(i, end, parts, kind);
     }
     fn insert(l: *Lattice, i: usize, end: usize, id: u32) !void {
-        var buf: [4096]u8 = undefined;
-        const data = try l.model.lookup(id, &buf);
+        if (l.scratch.items.len == 0) try l.scratch.resize(l.a, 256);
+        const data = while (true) {
+            break l.model.lookup(id, l.scratch.items) catch |err| switch (err) {
+                error.PronunciationTooLong => {
+                    try l.scratch.resize(l.a, 2 * l.scratch.items.len);
+                    continue;
+                },
+                else => return err,
+            };
+        };
         var entries = std.mem.splitScalar(u8, data, 1);
         while (entries.next()) |entry| {
             if (entry.len == 0) {
@@ -147,146 +168,346 @@ pub const Lattice = struct {
         var i: usize = 0;
         while (i < l.last) {
             const start = l.skip(i);
-            if (t.valid(i)) {
+            if (l.pos[i].valid) {
                 var matches = l.model.words.prefixes(t.slice(start, l.last));
                 var end = start;
                 while (matches.next()) |m| {
                     while (end < l.last and t.offsets[end] - t.offsets[start] < m.len) end += 1;
-                    if (t.valid(end) and t.offsets[end] - t.offsets[start] == m.len) try l.insert(i, end, m.id);
+                    if (l.pos[end].valid and t.offsets[end] - t.offsets[start] == m.len) try l.insert(i, end, m.id);
                 }
             }
             i = start + 1;
         }
     }
+    fn transformed(l: *Lattice, i: usize, end: usize, original: Bytes, key: Bytes) !bool {
+        if (eq(u8, original, key)) return false;
+        var matches = l.model.words.prefixes(key);
+        while (matches.next()) |m| if (m.len == key.len) {
+            try l.insert(i, end, m.id);
+            return true;
+        };
+        return false;
+    }
     fn unknown(l: *Lattice, i: usize, end: usize, allow: bool) !void {
         const start = l.skip(i);
         const t = l.text;
         const s = t.slice(start, end);
-        if (t.cats[start] == 'A') {
-            const lower = try std.ascii.allocLowerString(l.a, s);
-            if (!eq(u8, lower, s)) {
-                var matches = l.model.words.prefixes(lower);
-                while (matches.next()) |m| if (m.len == s.len) return l.insert(i, end, m.id);
-            }
+        // Dictionary lookup uses the transformed key but preserves the
+        // original span, even when case folding changes the UTF-8 length.
+        if (s.len == end - start) {
+            if (try l.transformed(i, end, s, try std.ascii.allocLowerString(l.a, s))) return;
+        } else {
+            const icu = try Icu.get(l.icu);
+            if (try l.transformed(i, end, s, try icu.foldCase(l.a, s))) return;
+            if (try l.transformed(i, end, s, try icu.normalize(l.a, s, true))) return;
         }
         if (!allow) return;
-        var is_kana = true;
-        for (t.cp[start..end]) |c| if (!jp.kana(c)) {
-            is_kana = false;
-            break;
-        };
-        if (is_kana) {
-            const bytes = try l.a.alloc(u8, s.len);
-            var len: usize = 0;
-            for (t.cp[start..end]) |c| len += try std.unicode.utf8Encode(switch (c) {
-                'ヵ', 'ヶ', 'ゕ' => 'か',
-                'ゖ' => 'け',
-                else => jp.hira(c),
-            }, bytes[len..]);
-            _ = try l.single(i, end, bytes[0..len], "");
+        if (try jp.kanaReading(l.a, t.cp[start..end])) |pron| {
+            _ = try l.single(i, end, pron, "");
             return;
         }
         if (try @import("foreign.zig").populate(l, i, start, end)) return;
         _ = try l.single(i, end, "*", "");
     }
-    pub fn populate(l: *Lattice) !void {
-        @import("foreign.zig").markUrls(l);
-        try l.dictionary();
-        try @import("numbers.zig").populateAll(l);
-        if (std.mem.findScalar(u8, l.text.cats, 'S') != null or std.mem.findScalar(u8, l.text.cats, 'C') != null) {
-            for (0..l.last) |at| {
-                const suffix = l.text.slice(at, l.last);
-                var it = l.model.salient.prefixes(suffix);
-                while (it.next()) |match| try l.indicators.append(l.a, .{ .at = at, .token = suffix[0..match.len] });
+    // Erase both adjacency entries and rebuild the longest-context caches
+    // used by the feature extractor. Preserve insertion order on score ties.
+    fn removeNode(l: *Lattice, n: *Node, at: usize) void {
+        const begin = &l.pos[n.begin];
+        const end = &l.pos[n.end];
+        _ = begin.starts.orderedRemove(at);
+        _ = end.ends.orderedRemove(std.mem.findScalar(*Node, end.ends.items, n).?);
+        if (begin.right == n) {
+            begin.right = null;
+            for (begin.starts.items) |q| {
+                if (begin.right == null or q.end > begin.right.?.end) begin.right = q;
             }
         }
+        // BaseJapaneseLattice::DeleteFromEnd recomputes the context with
+        // max_element(begin), even when the deleted node was not cached.
+        // Insert uses the opposite comparison. Both affect W-1 features.
+        end.left = null;
+        for (end.ends.items) |q| {
+            if (end.left == null or q.begin > end.left.?.begin) end.left = q;
+        }
+    }
+
+    fn hasNext(l: *const Lattice, n: *Node) bool {
+        if (n.end == l.last) return true;
+        for (l.pos[n.end].starts.items) |next| if (connected(n, next)) return true;
+        return false;
+    }
+
+    fn deleteIncomplete(l: *Lattice, span: *Node, i: usize) void {
+        var index: usize = 0;
+        while (index < l.pos[i].starts.items.len) {
+            const n = l.pos[i].starts.items[index];
+            if ((i != span.begin or n.end != span.end) and n.end <= span.end and
+                ((i != 0 and l.pos[i].ends.items.len == 0) or
+                    !l.hasNext(n)))
+            {
+                l.removeNode(n, index);
+            } else index += 1;
+        }
+    }
+
+    // SemioticLatticePopulator::Finish runs after the fallback pass and
+    // before counter sandhi. Deleting one gap can expose another on either side.
+    fn finishSemiotics(l: *Lattice) !void {
+        var spans: std.ArrayList(*Node) = .empty;
+        for (l.pos) |p| {
+            const first = spans.items.len;
+            next: for (p.starts.items) |n| {
+                if (n.kind.len == 0) continue;
+                for (spans.items[first..]) |s| if (s.end == n.end) continue :next;
+                try spans.append(l.a, n);
+            }
+        }
+        for (spans.items) |span| {
+            for (span.begin..span.end) |i| {
+                var index: usize = 0;
+                while (index < l.pos[i].starts.items.len) {
+                    const n = l.pos[i].starts.items[index];
+                    if (n.end <= span.end and (n.marked or (n.parts.len == 1 and eq(u8, n.pron, "*")))) {
+                        l.removeNode(n, index);
+                    } else index += 1;
+                }
+            }
+        }
+        for (spans.items) |span| {
+            for (span.begin..span.end) |i| l.deleteIncomplete(span, i);
+            var i = span.end;
+            while (i > span.begin) {
+                i -= 1;
+                l.deleteIncomplete(span, i);
+            }
+        }
+    }
+
+    fn populateIterationMark(l: *Lattice) !void {
+        for (l.text.cp, 0..) |c, i| {
+            if (i == 0 or c != '々') continue;
+            for (l.pos[i].ends.items) |prev| {
+                if (prev.begin != i - 1 or prev.parts.len != 1) continue;
+                if (eq(u8, prev.pron, "∅") or eq(u8, prev.pron, "*") or std.mem.startsWith(u8, prev.pron, "sil")) continue;
+                const node = try l.add(i, i + 1, try l.a.dupe(Part, prev.parts), "");
+                node.parts[0].spelling = "々";
+                try node.constrain(l.a, prev);
+            }
+        }
+    }
+
+    fn populateUnknownNodes(l: *Lattice) !void {
         const t = l.text;
         var i: usize = 0;
         while (i < l.last) {
-            const start = l.skip(i);
-            const c = t.cp[start];
-            if (c == '々' and start == i and i > 0) {
-                for (l.pos[i].ends.items) |p| {
-                    if (p.begin != i - 1 or p.parts.len != 1 or jp.first(p.pron) < 'ぁ') continue;
-                    const n = try l.add(i, i + 1, try l.a.dupe(Part, p.parts), "");
-                    n.parts[0].spelling = "々";
-                    n.left = p;
-                }
-            }
-            var end = start + 1;
-            if (c >= 'ァ' and c <= 'ヺ' and !jp.small(c)) {
-                while (end < l.last and t.cp[end] >= 0x30a0 and t.cp[end] <= 0x30ff and t.cp[end] != '・') end += 1;
-            } else if (t.cats[start] == 'A') {
-                // Apostrophes between Latin letters belong to the unknown word.
-                while (end < l.last) {
-                    const k = if (t.cp[end] == '\'') end + 1 else end;
-                    if (k >= l.last or t.cats[k] != 'A') break;
-                    if (jp.lowerUpper(t.cp[end - 1], t.cp[k])) break;
-                    end = k + 1;
-                }
-            } else if (t.cats[start] == 'O' or t.cats[start] == 'M' or t.cats[start] == 'E' or t.cats[start] == 'I' or t.cats[start] == 'H') {
-                end = t.scriptEnd(start);
-            } else if (jp.digit(c) or !t.valid(end)) {
-                while (end < l.last and !t.valid(end)) end += 1;
-            } else {
-                i = end;
-                continue;
-            }
-            if (l.pos[i].right) |known| if (known.end >= end) {
-                i = known.end;
+            const start = i;
+            const end = t.matchUnknown(start) orelse {
+                i += 1;
                 continue;
             };
-            if (t.valid(i) and t.valid(end)) try l.unknown(i, end, l.pos[i].right == null or (t.cats[start] == 'A' and std.mem.findScalar(u8, t.slice(start, end), '\'') != null));
             i = end;
-        }
-        // Complete gaps in both directions, including disconnected dictionary matches.
-        var changed = true;
-        while (changed) {
-            changed = false;
-            i = 0;
-            while (i < l.last) : (i = l.skip(i) + 1) {
-                const left = i == 0 or l.pos[i].left != null;
-                const right = l.pos[i].right != null;
-                if (left and !right) {
-                    var end = l.skip(i) + 1;
-                    while (end < l.last and !t.valid(end)) end += 1;
-                    try l.unknown(i, end, true);
-                    changed = true;
-                } else if (!left and right) {
-                    var j = i - 1;
-                    while (j > 0 and (!t.valid(j) or t.cats[j - 1] == 'c')) j -= 1;
-                    try l.unknown(j, i, true);
-                    changed = true;
+            var from = start;
+            while (from > 0 and t.cats[from - 1] == 'c') from -= 1;
+            const longest = l.pos[from].right;
+            if (longest) |known| {
+                if (known.end >= end) {
+                    i = known.end;
+                    continue;
+                }
+                if (known.end + 2 == end) {
+                    if (l.pos[known.end].right) |next| {
+                        if (eq(u8, next.surface, "'s")) {
+                            i = next.end;
+                            continue;
+                        }
+                    }
                 }
             }
+            if (hasSemiotic(l.pos[from].starts.items) or hasSemiotic(l.pos[end].ends.items)) continue;
+            if (!l.pos[from].valid or !l.pos[end].valid) continue;
+            const surface = t.slice(start, end);
+            const apostrophe = jp.caseSensitive(t.cp[start]) and std.mem.findScalar(u8, surface[0 .. surface.len - 1], '\'') != null;
+            try l.unknown(from, end, longest == null or apostrophe);
         }
+    }
+
+    fn populateFallback(l: *Lattice) !void {
+        var inserted = true;
+        while (inserted) {
+            inserted = false;
+            var pos: usize = 0;
+            while (pos < l.last) {
+                const begin = l.skip(pos);
+                const has_left = pos == 0 or l.pos[pos].ends.items.len > 0;
+                const has_right = l.pos[pos].starts.items.len > 0;
+                if (!has_left and has_right) {
+                    var from = pos;
+                    while (from > 0) {
+                        from -= 1;
+                        while (from > 0 and l.text.cats[from - 1] == 'c') from -= 1;
+                        if (l.skip(from) < pos and l.pos[from].valid and l.pos[pos].valid) {
+                            try l.unknown(from, pos, true);
+                            inserted = true;
+                            break;
+                        }
+                    }
+                } else if (has_left and !has_right) {
+                    var end = begin + 1;
+                    while (end <= l.last) : (end += 1) {
+                        if (l.pos[pos].valid and l.pos[end].valid) {
+                            try l.unknown(pos, end, true);
+                            inserted = true;
+                            break;
+                        }
+                    }
+                }
+                pos = begin + 1;
+            }
+        }
+    }
+
+    pub fn populate(l: *Lattice) !void {
+        var urls = url.Iterator{ .text = l.text.cp };
+        while (urls.next()) |span| {
+            for (l.pos[span.begin..span.end]) |*p| p.url = span.kind;
+        }
+        for (l.pos, 0..) |*p, i| p.valid = l.text.valid(i);
+        try l.dictionary();
+        try @import("numbers.zig").populateAll(l);
+        try l.populateIterationMark();
+        try l.populateUnknownNodes();
+        try l.populateFallback();
+        try l.finishSemiotics();
         try @import("counter.zig").apply(l);
+    }
+
+    fn analyzeLattice(l: *Lattice) !void {
+        var tokens: std.StringHashMapUnmanaged(usize) = .empty;
+        var letter: ?usize = null;
+        for (l.text.cats, 0..) |category, at| {
+            l.pos[at].preceding_letter = letter;
+            if (jp.letter(category)) letter = at;
+            const suffix = l.text.slice(at, l.text.cp.len);
+            var it = l.model.salient.prefixes(suffix);
+            while (it.next()) |match| {
+                const token = suffix[0..match.len];
+                const entry = try tokens.getOrPut(l.a, token);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = l.indicators.items.len;
+                    try l.indicators.append(l.a, .{ .indices = .empty, .token = token });
+                }
+                try l.indicators.items[entry.value_ptr.*].indices.append(l.a, at);
+            }
+        }
+        letter = null;
+        var i = l.text.cp.len;
+        while (i > 0) {
+            i -= 1;
+            if (jp.letter(l.text.cats[i])) letter = i;
+            l.pos[i].following_letter = letter;
+        }
+    }
+
+    fn hasSemiotic(nodes: []const *Node) bool {
+        for (nodes) |n| if (n.kind.len > 0) return true;
+        return false;
+    }
+
+    pub fn connected(q: *Node, n: *Node) bool {
+        return n.allowed_prev.items.len == 0 or std.mem.findScalar(*Node, n.allowed_prev.items, q) != null;
+    }
+
+    pub fn fullyConnectedLeft(l: *const Lattice, n: *const Node) bool {
+        return n.allowed_prev.items.len == 0 or n.allowed_prev.items.len == l.pos[n.begin].ends.items.len;
+    }
+
+    pub fn predecessors(l: *const Lattice, n: *const Node) []const *Node {
+        return if (l.fullyConnectedLeft(n)) l.pos[n.begin].ends.items else n.allowed_prev.items;
+    }
+
+    // Subako UnreachableNodes and AmbiguousSpansRange. A cut point has no
+    // crossing reachable nodes and no restricted incoming edges. Only spans
+    // starting with multiple reachable alternatives get feature vectors.
+    fn markAmbiguity(l: *Lattice) void {
+        for (l.pos[0..l.last], 0..) |p, i| {
+            for (p.starts.items) |n| {
+                n.reachable = i == 0 or for (p.ends.items) |q| {
+                    if (q.reachable and connected(q, n)) break true;
+                } else false;
+            }
+        }
+        var j = l.last;
+        while (j > 0) {
+            j -= 1;
+            for (l.pos[j].starts.items) |n| {
+                if (!n.reachable or n.end == l.last) continue;
+                n.reachable = for (l.pos[n.end].starts.items) |r| {
+                    if (r.reachable and connected(n, r)) break true;
+                } else false;
+            }
+        }
+        var frontier: usize = 0;
+        var ambiguous = false;
+        for (l.pos[0..l.last], 0..) |*p, i| {
+            var cut = i == frontier;
+            var count: usize = 0;
+            for (p.starts.items) |n| {
+                if (!n.reachable) continue;
+                count += 1;
+                frontier = @max(frontier, n.end);
+                if (cut) for (p.ends.items) |q| {
+                    if (!connected(q, n)) {
+                        cut = false;
+                        break;
+                    }
+                };
+            }
+            if (cut) ambiguous = count > 1;
+            p.ambiguous = ambiguous;
+        }
+    }
+
+    fn populateScore(l: *Lattice) !void {
+        l.markAmbiguity();
+        for (l.pos) |p| {
+            if (p.ambiguous) break;
+        } else return;
+        try l.analyzeLattice();
+        for (l.pos) |p| {
+            if (!p.ambiguous) continue;
+            for (p.starts.items) |n| n.score = try @import("features.zig").score(l, n);
+        }
+    }
+
+    // TextLatticeViterbiDecoder::FindBestPredecessor. Add the right node
+    // score before comparison so rounded ties select the first predecessor.
+    fn findBestPredecessor(l: *const Lattice, n: *Node) void {
+        if (n.begin == 0) {
+            n.best = n.score;
+            return;
+        }
+        for (l.predecessors(n)) |q| {
+            if (q.begin != 0 and q.prev == null) continue;
+            const score = q.best + n.score;
+            if (n.prev == null or score > n.best) {
+                n.prev = q;
+                n.best = score;
+            }
+        }
     }
 
     pub fn bestPath(l: *Lattice) ![]*Node {
         if (l.last == 0) return &.{};
-        // The plain-text API skips the extra gemination restrictions used
-        // by the upstream annotation populator.
-        const score = @import("features.zig").score;
-        for (l.pos[0..l.last], 0..) |p, i| {
-            for (p.starts.items) |n| {
-                var best: f32 = if (i == 0) 0 else -std.math.inf(f32);
-                for (p.ends.items) |q| {
-                    if (n.left != null and n.left != q) continue;
-                    if (((q.inserted and q.sandhi == .num) or (n.inserted and n.sandhi == .suffix)) and std.mem.findScalar(*Node, n.allowed_prev.items, q) == null) continue;
-                    if (q.best > best) {
-                        best = q.best;
-                        n.prev = q;
-                    }
-                }
-                n.best = best + try score(l, n);
-            }
+        try l.populateScore();
+        for (l.pos) |p| {
+            for (p.ends.items) |n| l.findBestPredecessor(n);
         }
         var last: ?*Node = null;
         for (l.pos[l.last].ends.items) |n| {
             if (last == null or n.best > last.?.best) last = n;
         }
-        if (last == null or !std.math.isFinite(last.?.best)) return error.NoPath;
+        // Decode returns an empty path when EOS is unreachable.
+        if (last == null or !std.math.isFinite(last.?.best)) return &.{};
         var path: std.ArrayList(*Node) = .empty;
         while (last) |n| {
             try path.append(l.a, n);

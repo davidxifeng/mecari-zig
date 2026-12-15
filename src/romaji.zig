@@ -4,25 +4,51 @@
 //! internally for its grapheme-to-phoneme decoder.
 const std = @import("std");
 const Bytes = []const u8;
-fn contains(set: Bytes, c: u8) bool {
-    return std.mem.findScalar(u8, set, c) != null;
+// LetterProps for the default RomajiToHiraganaPronOptions.
+const Mora = struct { group: u8, vowel: usize = 1 };
+const Props = struct {
+    geminate: bool = false,
+    oh: bool = false,
+    v: ?Mora = null,
+    small: bool = false,
+    yoon: bool = false,
+    y: ?Mora = null,
+    h: ?Mora = null,
+    w: ?Mora = null,
+};
+
+fn props(c: u8) Props {
+    return switch (c) {
+        'b', 'h', 'm', 'p', 'z' => .{ .geminate = true, .oh = true, .v = .{ .group = c }, .y = .{ .group = c } },
+        'c' => .{ .geminate = true, .oh = true, .v = .{ .group = 'k' }, .y = .{ .group = 't' }, .h = .{ .group = 't' } },
+        'd', 't' => .{ .geminate = true, .oh = true, .v = .{ .group = c }, .y = .{ .group = c }, .h = .{ .group = c, .vowel = 3 }, .w = .{ .group = c, .vowel = 4 } },
+        'f' => .{ .geminate = true, .oh = true, .v = .{ .group = 'h', .vowel = 2 }, .small = true, .y = .{ .group = 'h', .vowel = 2 } },
+        'g', 'k' => .{ .geminate = true, .oh = true, .v = .{ .group = c }, .y = .{ .group = c }, .w = .{ .group = c, .vowel = 2 } },
+        'j' => .{ .geminate = true, .oh = true, .v = .{ .group = 'z' }, .small = true, .yoon = true, .y = .{ .group = 'z' } },
+        'l', 'r' => .{ .oh = true, .v = .{ .group = 'r' }, .y = .{ .group = 'r' } },
+        'n' => .{ .oh = true, .v = .{ .group = 'n' }, .y = .{ .group = 'n' } },
+        'q' => .{ .oh = true, .v = .{ .group = 'k', .vowel = 2 }, .small = true, .y = .{ .group = 'k', .vowel = 2 }, .w = .{ .group = 'k', .vowel = 2 } },
+        's' => .{ .geminate = true, .oh = true, .v = .{ .group = c }, .y = .{ .group = c }, .h = .{ .group = c }, .w = .{ .group = c, .vowel = 2 } },
+        'v', 'w' => .{ .geminate = true, .oh = true },
+        else => .{},
+    };
 }
-fn row(c: u8) ?Bytes {
+fn row(c: u8) Bytes {
     return switch (c) {
         'a' => "あいうえお",
-        'k', 'c', 'q' => "かきくけこ",
+        'k' => "かきくけこ",
         'g' => "がぎぐげご",
         's' => "さしすせそ",
-        'z', 'j' => "ざじずぜぞ",
+        'z' => "ざじずぜぞ",
         't' => "たちつてと",
         'd' => "だぢづでど",
         'n' => "なにぬねの",
-        'h', 'f' => "はひふへほ",
+        'h' => "はひふへほ",
         'b' => "ばびぶべぼ",
         'p' => "ぱぴぷぺぽ",
         'm' => "まみむめも",
-        'r', 'l' => "らりるれろ",
-        else => null,
+        'r' => "らりるれろ",
+        else => unreachable,
     };
 }
 const Vowel = struct { index: usize, end: usize, long: bool };
@@ -33,7 +59,7 @@ fn vowel(s: Bytes, at: usize) ?Vowel {
         var long = false;
         if (at + 1 < s.len) {
             long = (s[at + 1] == c and (at == 0 or at + 2 == s.len)) or
-                (c == 'o' and s[at + 1] == 'h' and (at + 2 == s.len or contains("bcdfghjklmnpqrstvwz", s[at + 2])));
+                (c == 'o' and s[at + 1] == 'h' and (at + 2 == s.len or props(s[at + 2]).oh));
         }
         return .{ .index = idx, .end = at + 1 + @as(usize, @intFromBool(long)), .long = long };
     }
@@ -53,62 +79,91 @@ fn atIndex(group: Bytes, index: usize) Bytes {
 fn small(i: usize, contracted: bool) Bytes {
     return atIndex(if (contracted) "ゃぃゅぇょ" else "ぁぃぅぇぉ", i);
 }
-pub fn convert(a: std.mem.Allocator, word: Bytes) !?Bytes {
-    const s = try std.ascii.allocLowerString(a, word);
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < s.len) {
+const Converter = struct {
+    a: std.mem.Allocator,
+    input: Bytes,
+    out: std.ArrayList(u8) = .empty,
+    pos: usize = 0,
+    geminate_next: bool = false,
+
+    fn emit(self: *Converter, sound: Bytes, v: Vowel, extra: Bytes, geminatable: bool) !bool {
+        if (geminatable and self.geminate_next) {
+            try self.out.appendSlice(self.a, "っ");
+            self.geminate_next = false;
+        }
+        try self.out.appendSlice(self.a, sound);
+        try self.out.appendSlice(self.a, extra);
+        if (v.long) try self.out.appendSlice(self.a, "ー");
+        self.pos = v.end;
+        return true;
+    }
+
+    fn mora(self: *Converter, m: Mora, v: Vowel, extra: Bytes) !bool {
+        return self.emit(atIndex(row(m.group), m.vowel), v, extra, true);
+    }
+
+    fn step(self: *Converter) !bool {
+        const i = self.pos;
+        const s = self.input;
         const c = s[i];
         const next = if (i + 1 < s.len) s[i + 1] else 0;
-        if (c == next and i + 2 < s.len and s[i + 2] == c) return null;
-        if (vowel(s, i)) |v| {
-            try out.appendSlice(a, atIndex(row('a').?, v.index));
-            if (v.long) try out.appendSlice(a, "ー");
-            i = v.end;
-            continue;
+        if (c == next and i + 2 < s.len and s[i + 2] == c) return false;
+        if (vowel(s, i)) |v| return self.emit(atIndex(row('a'), v.index), v, "", false);
+        const letter = props(c);
+        if (letter.geminate and next == c) {
+            self.geminate_next = true;
+            self.pos += 1;
+            return true;
         }
-        if (c == next and contains("bcdfghjkmpstvwz", c)) {
-            if (c == 'w') return null;
-            try out.appendSlice(a, "っ");
-            i += 1;
-            continue;
-        }
-        const modifier: u8 = if (next == 'y' and contains("bcdfghjklmnpqrstvz", c)) 'y' else if (next == 'h' and contains("cdst", c)) 'h' else if (next == 'w' and contains("dgkqst", c)) 'w' else if (c == 't' and next == 's') 's' else 0;
-        const v = vowel(s, i + 1 + @as(usize, @intFromBool(modifier != 0))) orelse {
-            if (c != 'n') return null;
-            try out.appendSlice(a, "ん");
-            i += 1;
-            continue;
+        if (letter.v) |m| if (vowel(s, i + 1)) |v| {
+            if (!letter.small or m.vowel == v.index)
+                return self.mora(.{ .group = m.group, .vowel = v.index }, v, "");
+            return self.mora(m, v, small(v.index, letter.yoon));
         };
-        const idx = v.index;
-        if (c == 'w' or c == 'y') {
-            if (c == 'y' and idx == 1) return null;
-            const sound = if (c == 'w') ([_]Bytes{ "わ", "うぃ", "う", "うぇ", "を" })[idx] else ([_]Bytes{ "や", "", "ゆ", "いぇ", "よ" })[idx];
-            try out.appendSlice(a, sound);
-        } else if (c == 'v') {
-            try out.appendSlice(a, "ゔ");
-            if (modifier == 'y' or idx != 2) try out.appendSlice(a, small(idx, modifier == 'y'));
-        } else {
-            const group = row(if (c == 'c' and modifier != 0) 't' else c) orelse return null;
-            const main: usize = switch (modifier) {
-                'y' => if (c == 'f' or c == 'q') 2 else 1,
-                'h' => if (c == 'd' or c == 't') 3 else 1,
-                'w' => if (c == 'd' or c == 't') 4 else 2,
-                's' => 2,
-                else => switch (c) {
-                    'f', 'q' => 2,
-                    'j' => 1,
-                    else => idx,
-                },
-            };
-            try out.appendSlice(a, atIndex(group, main));
-            if (main != idx or modifier == 'y' or modifier == 'w')
-                try out.appendSlice(a, small(idx, modifier == 'y' or modifier == 'h' or c == 'j'));
+        if (next == 'y') if (letter.y) |m| if (vowel(s, i + 2)) |v| {
+            return self.mora(m, v, small(v.index, true));
+        };
+        if (next == 'h') if (letter.h) |m| if (vowel(s, i + 2)) |v| {
+            return self.mora(m, v, if (m.vowel == v.index) "" else small(v.index, true));
+        };
+        if (next == 'w') if (letter.w) |m| if (vowel(s, i + 2)) |v| {
+            return self.mora(m, v, small(v.index, false));
+        };
+        switch (c) {
+            'n' => {
+                try self.out.appendSlice(self.a, "ん");
+                self.pos += 1;
+                return true;
+            },
+            't' => {
+                if (next != 's') return false;
+                const v = vowel(s, i + 2) orelse return false;
+                return self.mora(.{ .group = 't', .vowel = 2 }, v, if (v.index == 2) "" else small(v.index, false));
+            },
+            'y' => {
+                const v = vowel(s, i + 1) orelse return false;
+                if (v.index == 1) return false;
+                return self.emit(([_]Bytes{ "や", "", "ゆ", "いぇ", "よ" })[v.index], v, "", false);
+            },
+            'v' => {
+                if (vowel(s, i + 1)) |v| return self.emit("ゔ", v, if (v.index == 2) "" else small(v.index, false), true);
+                if (next != 'y') return false;
+                const v = vowel(s, i + 2) orelse return false;
+                return self.emit("ゔ", v, small(v.index, true), true);
+            },
+            'w' => {
+                const v = vowel(s, i + 1) orelse return false;
+                return self.emit(([_]Bytes{ "わ", "うぃ", "う", "うぇ", "を" })[v.index], v, "", false);
+            },
+            else => return false,
         }
-        if (v.long) try out.appendSlice(a, "ー");
-        i = v.end;
     }
-    return if (out.items.len == 0) null else out.items;
+};
+
+pub fn convert(a: std.mem.Allocator, word: Bytes) !?Bytes {
+    var converter = Converter{ .a = a, .input = try std.ascii.allocLowerString(a, word) };
+    while (converter.pos < word.len) if (!try converter.step()) return null;
+    return if (converter.geminate_next) null else converter.out.items;
 }
 test "direct romanization, gemination and elongation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -117,20 +172,4 @@ test "direct romanization, gemination and elongation" {
         const got = try convert(arena.allocator(), word);
         if (expected) |s| try std.testing.expectEqualStrings(s, got.?) else try std.testing.expect(got == null);
     }
-}
-
-test "Mecari default romanization examples" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var lines = std.mem.tokenizeScalar(u8, @embedFile("romaji_cases.tsv"), '\n');
-    var ok = true;
-    while (lines.next()) |line| {
-        const end = std.mem.findScalar(u8, line, '\t').?;
-        const got = try convert(arena.allocator(), line[0..end]) orelse "*";
-        if (!std.mem.eql(u8, line[end + 1 ..], got)) {
-            std.debug.print("{s} expected {s}, got {s}\n", .{ line[0..end], line[end + 1 ..], got });
-            ok = false;
-        }
-    }
-    try std.testing.expect(ok);
 }

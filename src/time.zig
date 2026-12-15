@@ -1,6 +1,7 @@
 // Copyright 2026 Google LLC. Adapted from JapanesePopulateTimes and TimeZoneData.
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
+const jp = @import("text.zig");
 const nums = @import("numbers.zig");
 const lat = @import("lattice.zig");
 const bin = @import("binary.zig");
@@ -21,17 +22,17 @@ pub const Zones = struct {
 fn clock(l: *Lattice, b: *Parts, h: usize, m: usize, sec: ?Bytes) !void {
     const a = l.a;
     const read = l.model.output == .readings;
-    var time = try nums.cardinal(a, try std.fmt.allocPrint(a, "{d}", .{h}), read);
+    var time = try nums.cardinal(a, try std.fmt.allocPrint(a, "{d}", .{h}), l.model.output);
     const hour = &time.items[time.items.len - 1];
     if (h == 0) hour.* = part(if (read) "れい" else "れー", "零", 1) else hour.* = switch (h % 10) {
         4 => part("よ", "四", 0),
-        7 => part("しち", "七", 1),
+        7 => part("しち", "七", 2),
         9 => part("く", "九", 0),
         else => hour.*,
     };
     try time.append(a, part("じ", "時", 0));
     if (m != 0) {
-        const mins = try nums.cardinal(a, try std.fmt.allocPrint(a, "{d}", .{m}), read);
+        const mins = try nums.cardinal(a, try std.fmt.allocPrint(a, "{d}", .{m}), l.model.output);
         const last = &mins.items[mins.items.len - 1];
         last.* = switch (m % 10) {
             0 => part("じゅっ", "十", 0),
@@ -47,7 +48,7 @@ fn clock(l: *Lattice, b: *Parts, h: usize, m: usize, sec: ?Bytes) !void {
         }, "分", 0));
     }
     if (sec) |s| {
-        try time.appendSlice(a, (try nums.cardinal(a, s, read)).items);
+        try time.appendSlice(a, (try nums.cardinal(a, if (std.mem.eql(u8, s, "00")) "0" else s, l.model.output)).items);
         try time.append(a, part(if (read) "びょう" else "びょー", "秒", 1));
     }
     try b.appendSlice(a, time.items);
@@ -71,7 +72,7 @@ fn offset(l: *Lattice, b: *Parts, s: Bytes) !usize {
     if (n < s.len and std.ascii.isDigit(s[n])) return 0;
     try b.append(l.a, if (s[0] == '+') part("ぷらす", "プラス", 0) else part("まいなす", "マイナス", 0));
     if (m == 0) {
-        try b.appendSlice(l.a, (try nums.cardinal(l.a, digits, l.model.output == .readings)).items);
+        try b.appendSlice(l.a, (try nums.cardinal(l.a, if (h == 0) "0" else digits, l.model.output)).items);
     } else {
         try clock(l, b, h, if (m == 30) 0 else m, null);
         if (m == 30) try b.append(l.a, part("はん", "半", 1));
@@ -123,26 +124,35 @@ fn period(s: Bytes) ?Period {
     return if (pm) .pm else .am;
 }
 pub fn populate(l: *Lattice, spans: []const nums.Span) !void {
+    var i: usize = 0;
+    while (i + 1 < spans.len) {
+        i += try populateTime(l, spans[i..]);
+    }
+}
+
+fn populateTime(l: *Lattice, spans: []const nums.Span) !usize {
     const t = l.text;
     const left = spans[0];
     const right = spans[1];
-    if (!left.arabic or !right.arabic or left.digits.len > 2 or right.digits.len != 2) return;
-    if (left.start >= 2 and t.cp[left.start - 1] == ':' and t.cats[left.start - 2] == 'S') return;
+    if (right.start != left.end + 1 or t.cp[left.end] != ':') return 1;
+    if (!left.arabic() or !right.arabic() or left.digits.len > 2 or right.digits.len != 2) return 1;
+    if (left.start >= 2 and t.cp[left.start - 1] == ':' and t.cats[left.start - 2] == 'S') return 1;
     const h = left.value();
     const m = right.value();
-    if (h > 32 or m >= 60) return;
+    if (h > 32 or m >= 60) return 1;
     var start = left.begin;
     var stop = right.end;
     var sec: ?Bytes = null;
-    if (spans.len >= 3 and spans[2].start == stop + 1 and spans[2].arabic and (t.cp[stop] == ':' or t.cp[stop] == '.')) {
-        if (spans[2].digits.len > 2 or spans[2].value() > 60) return;
+    if (spans.len >= 3 and spans[2].start == stop + 1 and spans[2].arabic() and (t.cp[stop] == ':' or t.cp[stop] == '.')) {
+        if (spans[2].digits.len > 2 or spans[2].value() > 60) return 1;
         sec = spans[2].digits;
         stop = spans[2].end;
     }
+    const consumed: usize = if (sec == null) 2 else 3;
     var affix: ?Period = null;
     var k = start -| 5;
     while (k < start) : (k += 1) {
-        if (k > 0 and t.cats[k - 1] == 'A') continue;
+        if (k > 0 and jp.hasLatinScript(t.cp[k - 1])) continue;
         if (period(t.slice(k, start))) |p| {
             affix = p;
             start = k;
@@ -150,14 +160,19 @@ pub fn populate(l: *Lattice, spans: []const nums.Span) !void {
             break;
         }
     }
-    if (affix == null) {
-        const after = l.skip(stop);
+    var pm = affix == .pm;
+    {
+        var after = right.end;
+        while (after < l.last and t.cp[after] == ' ') after += 1;
         k = @min(after + 5, l.last);
         while (k > after) : (k -= 1) {
-            if (k < l.last and t.cats[k] == 'A') continue;
+            if (k < l.last and jp.hasLatinScript(t.cp[k])) continue;
             if (period(t.slice(after, k))) |p| {
-                affix = p;
-                stop = k;
+                pm = pm or p == .pm;
+                if (affix == null) {
+                    affix = p;
+                    stop = k;
+                }
                 break;
             }
         }
@@ -170,13 +185,14 @@ pub fn populate(l: *Lattice, spans: []const nums.Span) !void {
             if (std.ascii.isAlphabetic(c)) try b.append(l.a, part(@import("foreign.zig").letters[std.ascii.toLower(c) - 'a'], letters[j..][0..1], 1));
         };
         _ = try l.add(start, stop, b.items, "TIME_OF_DAY_24");
-        if (tz != null) return;
+        if (tz != null) return consumed;
     }
     const before = t.slice(0, left.begin);
-    if (std.mem.endsWith(u8, before, "ごご") or std.mem.endsWith(u8, before, "ごぜん")) return;
-    const hour = if (affix == .pm and h < 12) h + 12 else h % 24;
+    if (std.mem.endsWith(u8, before, "ごご") or std.mem.endsWith(u8, before, "ごぜん")) return consumed;
+    const hour = if (pm and h < 12) h + 12 else h % 24;
     var b: Parts = .empty;
     try b.append(l.a, if (hour < 13) part("ごぜん", "午前", 1) else part("ごご", "午後", 1));
     try clock(l, &b, if (hour == 0) 12 else if (hour > 12) hour - 12 else hour, m, sec);
     _ = try l.add(start, stop, b.items, "TIME_OF_DAY_12");
+    return consumed;
 }

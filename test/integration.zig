@@ -21,6 +21,9 @@ test "model owns file and can serve independent analyzers" {
     try testing.expectEqualStrings("東京都に行きます。", r.normalized);
     for (r.tokens) |t| try testing.expectEqualStrings(r.normalized[t.start..t.end], t.surface);
     try testing.expectEqual(0, (try first.analyze(" \t")).tokens.len);
+    // The variation selector blocks the only path after the fraction.
+    try testing.expectEqual(0, (try first.analyze("½\u{fe0f}")).tokens.len);
+    try testing.expectError(error.InvalidDecimal, first.analyze("4.2億億"));
     try testing.expectError(error.InvalidUtf8, first.analyze("\xff"));
     try testing.expectEqualStrings("きょう", (try first.analyze("今日")).tokens[0].pronunciation);
 }
@@ -56,6 +59,8 @@ test "dates, currencies and time zones retain their spans, type and pitch parts"
     for ([_]Case{
         .{ "2024-02-29", "DATE_YMD", "にせんにじゅうよねんにがつにじゅうくにち" },
         .{ "2.5兆円", "MONEY_AS_DECIMAL", "にーてんごちょうえん" },
+        .{ "$000-1M", "MONEY", "ぜろからひゃくまんどる" },
+        .{ "$000-1", "MONEY", "からいちどる" },
         .{ "£1.01", "MONEY", "いちぽんどいちぺにー" },
         .{ "12:30 JST", "TIME_OF_DAY_24", "にほんひょーじゅんじじゅうにじさんじゅっぷん" },
         .{ "0xFF", "BASE_PREFIXED_DIGITS", "じゅうろくしんすうえふえふ" },
@@ -99,4 +104,53 @@ test "the plain text entry point uses the same normalization for tenji" {
     try testing.expectEqualStrings("1 ½", r.normalized);
     try testing.expectEqual(2, r.tokens.len);
     try testing.expectEqualStrings("*", r.tokens[1].pronunciation);
+}
+
+test "single digits, cloned counters, and unknown dictionary keys" {
+    var model = try mecari.Model.load(testing.allocator, testing.io, "models/mecari_readings_pitch.bin");
+    defer model.deinit();
+    var analyzer = mecari.Analyzer.init(testing.allocator, &model);
+    defer analyzer.deinit();
+    const single = try analyzer.analyze("3本");
+    try testing.expectEqualStrings("INTEGER", single.tokens[0].kind.?);
+    try testing.expectEqualStrings("ぼん", single.tokens[1].pronunciation);
+    const counter = try analyzer.analyze("11盃");
+    try testing.expectEqualStrings("じゅういっ", counter.tokens[0].pronunciation);
+    try testing.expectEqual(1, counter.tokens[0].parts[1].accent.?.downstep);
+    try testing.expectEqualStrings("ぱい", counter.tokens[1].pronunciation);
+    const roman = try analyzer.analyze("Ⅳ");
+    try testing.expectEqualStrings("Ⅳ", roman.normalized);
+    try testing.expectEqualStrings("よん", roman.tokens[0].pronunciation);
+}
+
+test "URL labels change punctuation and digit readings" {
+    var model = try mecari.Model.load(testing.allocator, testing.io, "models/mecari_readings.bin");
+    defer model.deinit();
+    var analyzer = mecari.Analyzer.init(testing.allocator, &model);
+    defer analyzer.deinit();
+    for ([_][]const u8{ "site.ac", "site.aC", "site.AC" }, [_][]const u8{ "どっと", "∅", "どっと" }) |input, expected| {
+        const result = try analyzer.analyze(input);
+        try testing.expectEqualStrings(".", result.tokens[1].surface);
+        try testing.expectEqualStrings(expected, result.tokens[1].pronunciation);
+    }
+    const short = try analyzer.analyze("1::1");
+    try testing.expectEqualStrings("いっ", short.tokens[3].pronunciation);
+}
+
+test "numeric spans preserve ambiguous separators and the word after a postal code" {
+    var model = try mecari.Model.load(testing.allocator, testing.io, "models/mecari_readings.bin");
+    defer model.deinit();
+    var analyzer = mecari.Analyzer.init(testing.allocator, &model);
+    defer analyzer.deinit();
+    const address = try analyzer.analyze("〒606-8321京都");
+    try testing.expectEqual(5, address.tokens.len);
+    try testing.expectEqualStrings("8321", address.tokens[3].surface);
+    try testing.expectEqualStrings("きょうと", address.tokens[4].pronunciation);
+    const time = try analyzer.analyze("10:20、2018");
+    try testing.expectEqualStrings("10:20", time.tokens[0].surface);
+    try testing.expectEqualStrings("じゅうじにじゅっぷん", time.tokens[0].pronunciation);
+    const grouped = try analyzer.analyze("一、〇〇〇");
+    try testing.expectEqualStrings("せん", grouped.tokens[0].pronunciation);
+    const year = try analyzer.analyze("1、123");
+    try testing.expectEqualStrings("YEARS_LIST", year.tokens[0].kind.?);
 }

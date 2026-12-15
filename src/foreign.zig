@@ -9,6 +9,7 @@ const romaji = @import("romaji.zig").convert;
 const Trie = @import("trie.zig").Trie;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
+extern fn set_graphemebreaks_utf8(s: [*]const u8, len: usize, lang: ?[*:0]const u8, breaks: [*]u8) void;
 const geminatable = "bcdfghjkmprstvwz";
 fn contains(s: Bytes, c: u8) bool {
     return std.mem.findScalar(u8, s, c) != null;
@@ -124,6 +125,7 @@ const Prefix = struct {
                 return null;
             };
             if (!canConvert(buf.view()[k..])) return null;
+            @memset(buf.buf[k..], 0);
             buf.len = k;
             buf.prepend(&rest);
         }
@@ -134,8 +136,8 @@ const Prefix = struct {
 };
 
 fn valid(left: Bytes, right: Bytes) bool {
-    const l = left[left.len - 1];
-    const r = right[0];
+    const l = if (left.len == 0) 0 else left[left.len - 1];
+    const r = if (right.len == 0) 0 else right[0];
     if (r == '-') return vowel(l);
     return !std.ascii.isLower(l) or !std.ascii.isLower(r) or keys.valid[l - 'a'][r - 'a'];
 }
@@ -164,6 +166,8 @@ const Context = struct {
     offsets: []const usize,
     classes: Bytes,
     syllable_count: Bytes,
+    key: []u8,
+    gr: []u8,
 
     fn slice(ctx: Context, begin: usize, end: usize) Bytes {
         return ctx.word[ctx.offsets[begin]..ctx.offsets[end]];
@@ -175,7 +179,7 @@ const Context = struct {
         return ctx.index.weight(&bytes);
     }
     fn add(ctx: Context, parts: []const Bytes) f32 {
-        var buf: [128]u8 = undefined;
+        const buf = ctx.key;
         var n: usize = 0;
         for (parts) |p| {
             @memcpy(buf[n..][0..p.len], p);
@@ -186,8 +190,7 @@ const Context = struct {
     fn score(ctx: Context, begin: usize, end: usize, rom: Bytes) f32 {
         const c = ctx.classes;
         const g = ctx.slice(begin, end);
-        var gr_buf: [64]u8 = undefined;
-        const gr = std.fmt.bufPrint(&gr_buf, "{s}|{s}", .{ g, rom }) catch unreachable;
+        const gr = std.fmt.bufPrint(ctx.gr, "{s}|{s}", .{ g, rom }) catch unreachable;
         var sum = ctx.add(&.{ "GR+SYL_LEN[", ctx.syllable_count, "]=", gr });
         const left = @min(begin, 4);
         const right = @min(c.len - end, 5);
@@ -199,7 +202,7 @@ const Context = struct {
                     if (i + j > (if (phon) 5 else 6) or ((i == left or j == right) and i + j > 4)) break;
                     if (if (phon) i + j == 0 else i == 2 and j == 2) continue;
                     const name = [_]u8{ if (phon) 'C' else 'G', '(', if (i == 0) '0' else '-', @intCast('0' + i), ',', @intCast('0' + j), ')' };
-                    var key: [128]u8 = undefined;
+                    const key = ctx.key;
                     var len: usize = 0;
                     key[0] = '^';
                     len += 1;
@@ -283,87 +286,106 @@ pub const Converter = struct {
     }
     const Node = struct {
         id: u32,
-        rom: Bytes,
+        rom: Bytes = "",
         begin: usize,
-        score: f32,
-        best: f32,
-        prev: ?*const Node,
+        score: f32 = 0,
+        best: f32 = 0,
+        prev: ?*const Node = null,
+
+        fn findBestPredecessor(node: *Node, ctx: Context, n: u32, incoming: []const std.ArrayList(Node)) void {
+            for (incoming[node.begin].items) |*left| {
+                if (left.id != n and left.prev == null) continue;
+                if (!valid(left.rom, node.rom)) continue;
+                const score = left.best + (node.score + ctx.edge(left.id, node.id, n));
+                if (node.prev == null or score > node.best) {
+                    node.best = score;
+                    node.prev = left;
+                }
+            }
+        }
     };
-    const Path = struct {
+
+    const Hypothesis = struct {
         node: *const Node,
-        prefix: Prefix,
-        score: f32,
-        next: ?*const Path,
+        prefix: Prefix = .{},
+        fx: f32,
+        gx: f32,
+        next: ?*const Hypothesis = null,
+
+        fn compare(_: void, x: *const Hypothesis, y: *const Hypothesis) std.math.Order {
+            return std.math.order(y.fx, x.fx);
+        }
     };
-    fn constrained(a: Allocator, ctx: Context, n: u32, incoming: []const std.ArrayList(Node), buf: []u8) !?Bytes {
-        const paths = try a.alloc(std.ArrayList(Path), incoming.len);
-        @memset(paths, .empty);
-        const last = incoming.len - 1;
-        var end = last;
-        while (end != 0) : (end -= 1) {
-            for (incoming[end].items) |*p| {
-                const out = &paths[p.begin];
-                if (end == last) {
-                    const prefix = (Prefix{}).extend(p.rom, p.begin == 0) orelse continue;
-                    try out.append(a, .{ .node = p, .prefix = prefix, .score = p.score + ctx.edge(p.id, n, n), .next = null });
-                    continue;
+
+    // TextLatticeViterbiDecoder::DecodeWithConstrainedSearch. Search from
+    // EOS toward BOS, with Viterbi backtrace scores as the A* heuristic.
+    fn constrained(a: Allocator, ctx: Context, eos: *const Node, incoming: []const std.ArrayList(Node), buf: []u8) !?Bytes {
+        const Agenda = std.PriorityQueue(*const Hypothesis, void, Hypothesis.compare);
+        const Key = struct { node: *const Node, prefix: Prefix };
+        var agenda: Agenda = .empty;
+        var closed: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        const initial = Hypothesis{ .node = eos, .fx = eos.best, .gx = eos.best };
+        try agenda.push(a, &initial);
+        var allocated: usize = 1;
+        while (agenda.pop()) |top| {
+            const node = top.node;
+            if ((try closed.getOrPut(a, .{ .node = node, .prefix = top.prefix })).found_existing) continue;
+            if (node == &incoming[0].items[0]) {
+                var len: usize = 0;
+                var link = top.next.?;
+                while (link.next) |next| : (link = next) {
+                    @memcpy(buf[len..][0..link.node.rom.len], link.node.rom);
+                    len += link.node.rom.len;
                 }
-                // For a fixed node, future transitions depend only on the
-                // remaining prefix. Keep the highest scoring path per prefix.
-                const first = out.items.len;
-                next: for (paths[end].items) |*q| {
-                    if (!valid(p.rom, q.node.rom)) continue;
-                    const prefix = q.prefix.extend(p.rom, p.begin == 0) orelse continue;
-                    const candidate = Path{ .node = p, .prefix = prefix, .score = p.score + ctx.edge(p.id, q.node.id, n) + q.score, .next = q };
-                    for (out.items[first..]) |*prior| {
-                        if (!std.mem.eql(u8, prior.prefix.view(), prefix.view())) continue;
-                        if (candidate.score > prior.score) prior.* = candidate;
-                        continue :next;
-                    }
-                    try out.append(a, candidate);
-                }
+                return kana(a, buf[0..len]);
+            }
+            for (incoming[node.begin].items) |*left| {
+                if (left.id != eos.id and left.prev == null) continue;
+                if (!valid(left.rom, node.rom)) continue;
+                if (allocated >= 1_000_000) return null;
+                const prefix = top.prefix.extend(left.rom, left.begin == 0) orelse continue;
+                if (closed.contains(.{ .node = left, .prefix = prefix })) continue;
+                const hyp = try a.create(Hypothesis);
+                allocated += 1;
+                const gx = (node.score + ctx.edge(left.id, node.id, eos.id)) + top.gx;
+                hyp.* = .{ .node = left, .gx = gx, .fx = left.best + gx, .next = top, .prefix = prefix };
+                try agenda.push(a, hyp);
+            }
+            if (agenda.items.len >= 100_000) {
+                var best: Agenda = .empty;
+                for (0..512) |_| try best.push(a, agenda.pop().?);
+                agenda = best;
             }
         }
-        var head: ?*const Path = null;
-        var best: f32 = -std.math.inf(f32);
-        for (paths[0].items) |*path| {
-            const score = path.score + ctx.edge(n, path.node.id, n);
-            if (score > best) {
-                best = score;
-                head = path;
-            }
-        }
-        if (head == null) return null;
-        var len: usize = 0;
-        while (head) |p| {
-            @memcpy(buf[len..][0..p.node.rom.len], p.node.rom);
-            len += p.node.rom.len;
-            head = p.next;
-        }
-        return kana(a, buf[0..len]);
+        return null;
     }
-    fn convert(self: *const Converter, a: Allocator, s: Bytes) !?Bytes {
-        // Graph positions count graphemes. Feature keys and trie lookups use UTF-8.
+
+    fn convert(self: *const Converter, a: Allocator, icu: *Icu, input: Bytes) !?Bytes {
+        const s = try icu.normalize(a, try icu.foldCase(a, input), false);
+        if (s.len == 0) return null;
+        const breaks = try a.alloc(u8, s.len);
+        set_graphemebreaks_utf8(s.ptr, s.len, null, breaks.ptr);
         const offsets = try a.alloc(usize, s.len + 1);
         const classes = try a.alloc(u8, s.len);
-        var view = std.unicode.Utf8View.initUnchecked(s).iterator();
         var size: usize = 0;
-        while (view.nextCodepointSlice()) |g| {
-            offsets[size] = view.i - g.len;
-            classes[size] = if (!std.ascii.isAlphabetic(g[0])) 'X' else if (vowel(g[0])) 'V' else 'C';
+        offsets[0] = 0;
+        for (breaks, 0..) |brk, i| {
+            if (brk != 0) continue;
+            const c = s[offsets[size]];
+            classes[size] = if (!std.ascii.isAlphabetic(c)) 'X' else if (vowel(c)) 'V' else 'C';
             size += 1;
+            offsets[size] = i + 1;
         }
-        offsets[size] = s.len;
-        const ctx = Context{ .index = &self.index, .word = s, .classes = classes[0..size], .offsets = offsets[0 .. size + 1], .syllable_count = syllables(s) };
+        if (size == 0) return null;
+        const ctx = Context{ .index = &self.index, .word = s, .classes = classes[0..size], .offsets = offsets[0 .. size + 1], .syllable_count = syllables(s), .key = try a.alloc(u8, s.len + 64), .gr = try a.alloc(u8, s.len + 8) };
         const n: u32 = @intCast(self.choices.len);
-        // Each position is complete before we take pointers into its incoming list.
         const incoming = try a.alloc(std.ArrayList(Node), size + 1);
         @memset(incoming, .empty);
+        try incoming[0].append(a, .{ .begin = 0, .id = n });
         for (0..size) |begin| {
             var it = self.trie.prefixes(s[offsets[begin]..]);
             var end = begin;
             while (it.next()) |match| {
-                if (match.len > 48) return error.InvalidModel;
                 const byte_end = offsets[begin] + match.len;
                 while (offsets[end] < byte_end) end += 1;
                 if (offsets[end] != byte_end) continue;
@@ -373,41 +395,24 @@ pub const Converter = struct {
                     if (contains(r, '\'')) {
                         if (end != size or last != '\'') continue;
                     } else if (end == size and !vowel(last) and last != '-' and last != '.') continue;
-                    var prev: ?*const Node = null;
-                    var best: f32 = if (begin == 0) ctx.edge(n, match.id, n) else -std.math.inf(f32);
-                    for (incoming[begin].items) |*p| {
-                        if (!valid(p.rom, r)) continue;
-                        const v = p.best + ctx.edge(p.id, match.id, n);
-                        if (v > best) {
-                            prev = p;
-                            best = v;
-                        }
-                    }
-                    if (!std.math.isFinite(best)) continue;
-                    const score = ctx.score(begin, end, r);
-                    try incoming[end].append(a, .{ .begin = begin, .score = score, .prev = prev, .best = best + score, .rom = r, .id = match.id });
+                    try incoming[end].append(a, .{ .begin = begin, .score = ctx.score(begin, end, r), .rom = r, .id = match.id });
                 }
             }
         }
-        var tail: ?*const Node = null;
-        var best: f32 = -std.math.inf(f32);
-        for (incoming[size].items) |*p| {
-            const v = p.best + ctx.edge(p.id, n, n);
-            if (v > best) {
-                best = v;
-                tail = p;
-            }
+        for (incoming[1..]) |column| {
+            for (column.items) |*node| node.findBestPredecessor(ctx, n, incoming);
         }
-        if (tail == null) return null;
-        const buf = try a.alloc(u8, s.len * 7);
+        var eos = Node{ .begin = size, .id = n };
+        eos.findBestPredecessor(ctx, n, incoming);
+        var tail = eos.prev orelse return null;
+        const buf = try a.alloc(u8, size * 7);
         var i = buf.len;
-        while (tail) |node| {
-            i -= node.rom.len;
-            @memcpy(buf[i..][0..node.rom.len], node.rom);
-            tail = node.prev;
+        while (tail.prev) |prev| : (tail = prev) {
+            i -= tail.rom.len;
+            @memcpy(buf[i..][0..tail.rom.len], tail.rom);
         }
         if (try kana(a, buf[i..])) |pron| return pron;
-        return constrained(a, ctx, n, incoming, buf);
+        return constrained(a, ctx, &eos, incoming, buf);
     }
 };
 fn accent(a: Allocator, s: Bytes) !u8 {
@@ -436,99 +441,38 @@ fn transliterate(l: *lat.Lattice, i: usize, end: usize, s: Bytes) !bool {
     const a = l.a;
     const model = if (l.model.foreign) |*conv| conv else null;
     var parts: std.ArrayList(lat.Part) = .empty;
-    if (try romaji(a, s)) |pron| {
-        try parts.append(a, try predicted(a, pron));
-    } else if (s.len == end - l.skip(i)) {
-        const m = model orelse return false;
-        const pron = try m.convert(a, try std.ascii.allocLowerString(a, s)) orelse return false;
-        try parts.append(a, try predicted(a, pron));
-    } else {
-        if (l.icu.* == null) l.icu.* = try Icu.init();
-        const icu = &l.icu.*.?;
-        const word = try icu.foldCase(a, s);
-        if (model) |m| {
-            if (try m.convert(a, word)) |pron| try parts.append(a, try predicted(a, pron));
+    var inputs = std.mem.tokenizeScalar(u8, s, ' ');
+    while (inputs.next()) |input| {
+        if (try romaji(a, input)) |pron| {
+            try parts.append(a, try predicted(a, pron));
+            continue;
         }
-        if (parts.items.len == 0) {
-            const latin = try icu.latin(a, word, if (model) |m| m.supported else "āēīōūĀĒĪŌŪ");
-            var words = std.mem.tokenizeScalar(u8, latin, ' ');
-            while (words.next()) |w| {
-                const p = try romaji(a, w) orelse if (model) |m| try m.convert(a, w) orelse return false else return false;
-                try parts.append(a, try predicted(a, p));
+        const icu = try Icu.get(l.icu);
+        if (model) |m| {
+            if (try m.convert(a, icu, input)) |pron| {
+                try parts.append(a, try predicted(a, pron));
+                continue;
             }
         }
+        const latin = try icu.latin(a, input, if (model) |m| m.supported else "āēīōūĀĒĪŌŪ");
+        var words = std.mem.tokenizeScalar(u8, latin, ' ');
+        const before = parts.items.len;
+        while (words.next()) |w| {
+            const p = try romaji(a, w) orelse if (model) |m| try m.convert(a, icu, w) orelse return false else return false;
+            try parts.append(a, try predicted(a, p));
+        }
+        if (parts.items.len == before) return false;
     }
     if (parts.items.len == 0) return false;
     (try l.add(i, end, parts.items, "")).foreign_type = "ASWD";
     return true;
 }
 pub const letters = [_]Bytes{ "えー", "びー", "しー", "でぃー", "いー", "えふ", "じー", "えいち", "あい", "じぇー", "けー", "える", "えむ", "えぬ", "おー", "ぴー", "きゅー", "あーる", "えす", "てぃー", "ゆー", "ぶい", "だぶりゅー", "えっくす", "わい", "ぜっと" };
-fn beforeDomainSuffix(text: Bytes) bool {
-    if (text.len < 3 or text[0] != '.') return false;
-    var end: usize = 1;
-    while (end < text.len and std.ascii.isAlphabetic(text[end])) end += 1;
-    var lines = std.mem.tokenizeScalar(u8, @embedFile("data/tlds.txt"), '\n');
-    while (lines.next()) |line| if (std.ascii.eqlIgnoreCase(line, text[1..end])) return true;
-    return false;
-}
-fn ipv4(domain: Bytes) bool {
-    var fields = std.mem.splitScalar(u8, domain, '.');
-    for (0..4) |_| {
-        const f = fields.next() orelse return false;
-        if (f.len == 0 or f.len > 3) return false;
-        for (f) |c| if (!std.ascii.isDigit(c)) return false;
-        if (f.len == 3 and (f[0] == '0' or (std.fmt.parseInt(u16, f, 10) catch return false) > 254)) return false;
-    }
-    return fields.next() == null;
-}
-fn ipv6(host: Bytes) bool {
-    if (std.mem.countScalar(u8, host, ':') < 2) return false;
-    _ = std.Io.net.Ip6Address.parse(host, 0) catch return false;
-    return true;
-}
-fn macAddress(host: Bytes) bool {
-    if (host.len != 17) return false;
-    for (host, 0..) |c, i| {
-        if (i % 3 == 2) {
-            if (c != ':' and c != '-') return false;
-        } else if (!std.ascii.isHex(c)) return false;
-    }
-    return true;
-}
-pub fn markUrls(l: *lat.Lattice) void {
-    const t = l.text;
-    var i: usize = 0;
-    while (i < l.last) {
-        if (t.cp[i] >= 128 or (!std.ascii.isAlphanumeric(@intCast(t.cp[i])) and !(t.cp[i] == ':' and i + 1 < l.last and t.cp[i + 1] == ':'))) {
-            i += 1;
-            continue;
-        }
-        var stop = i;
-        while (stop < l.last and t.cp[stop] < 128 and (std.ascii.isAlphanumeric(@intCast(t.cp[stop])) or contains("-._~:/?#[]@!$&'()*+,;=%", @intCast(t.cp[stop])))) stop += 1;
-        const raw = t.slice(i, stop);
-        const scheme = std.mem.find(u8, raw, "://");
-        const begin = if (scheme) |p| p + 3 else 0;
-        const path = std.mem.findAnyPos(u8, raw, begin, "/?#") orelse raw.len;
-        const user = std.mem.findScalarLast(u8, raw[begin..path], '@');
-        const host = begin + if (user) |u| u + 1 else 0;
-        const authority = raw[host..path];
-        const v6 = ipv6(authority);
-        const mac = macAddress(authority);
-        const port = if (v6 or mac) path else std.mem.findScalarPos(u8, raw, host, ':') orelse path;
-        const domain = raw[host..@min(port, path)];
-        const dot = std.mem.findScalarLast(u8, domain, '.');
-        const ip = v6 or ipv4(domain);
-        if (ip or mac or scheme != null or (dot != null and beforeDomainSuffix(domain[dot.?..]))) {
-            const host_type: Bytes = if (ip) "URL_IP" else if (mac) "URL_MAC" else "URL_DOMAIN";
-            for (l.pos[i..stop], 0..) |*p, j| {
-                p.url = if (j < begin) "URL_SCHEME" else if (j < host) "URL_USER" else if (j >= path) "URL_PATH_QUERY_FRAGMENT" else if (j >= port) "URL_PORT" else host_type;
-            }
-        }
-        i = stop;
-    }
-}
+
 pub fn populate(l: *lat.Lattice, i: usize, start: usize, end: usize) !bool {
-    if (!jp.letter(l.text.cats[start])) return false;
+    for (l.text.cats[i..end]) |category| {
+        if (jp.letter(category)) break;
+    } else return false;
     const s = l.text.slice(start, end);
     const word = try transliterate(l, i, end, s);
     var vowels: usize = 0;
@@ -538,7 +482,7 @@ pub fn populate(l: *lat.Lattice, i: usize, start: usize, end: usize) !bool {
         if (contains("AEIOUY", std.ascii.toUpper(c))) vowels += 1;
         if (std.ascii.isLower(c)) lower += 1;
     }
-    if (s.len > 4 and vowels != 0 and vowels != s.len and lower > 1 and l.pos[start].url.len == 0) return word;
+    if (s.len > 4 and vowels != 0 and vowels != s.len and lower > 1 and l.pos[start].url == .NONE) return word;
     const parts = try l.a.alloc(lat.Part, s.len);
     for (parts, s, 0..) |*p, c, j| p.* = .{ .pron = letters[std.ascii.toUpper(c) - 'A'], .accents = "\x01", .spelling = s[j..][0..1] };
     (try l.add(i, end, parts, "")).foreign_type = "LSEQ";

@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const lib = b.addModule("mecari", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     lib.link_libc = true;
+    lib.linkSystemLibrary("unibreak", .{});
     const exe = b.addExecutable(.{ .name = "mecari", .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,

@@ -10,7 +10,8 @@ const Part = lat.Part;
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
-const after = 64;
+const max_moras = 31;
+const after = 2 * (max_moras + 1);
 const missing = 255;
 
 fn pause(p: Bytes) bool {
@@ -30,7 +31,7 @@ fn questionIndex(path: []*Node, cats: Bytes) usize {
     while (i > 0) {
         i -= 1;
         const n = path[i];
-        if (n.start + 1 != n.end or cats[n.start] < 'V' or cats[n.start] > '[') {
+        if (n.start + 1 != n.end or !jp.punctuation(cats[n.start])) {
             if (q > 0) return q;
             if (i != 0 and eq(u8, n.surface, "か") and (eq(u8, path[i - 1].surface, "です") or eq(u8, path[i - 1].surface, "ます"))) return i;
             break;
@@ -89,7 +90,7 @@ const Features = struct {
         }
         if (number(s)) try f.add(&.{"N"});
         if (n.parts.len == 1) {
-            if (try @import("counter.zig").category(l.model.counters, s, p)) |category| {
+            if (try @import("counter.zig").category(f.a, l.model.counters, s, p)) |category| {
                 try f.add(&.{"C"});
                 try f.add(&.{ "C:", category });
             }
@@ -208,6 +209,34 @@ fn edge(index: *const Index, l: Unit, ls: u8, r: Unit, rs: u8) f32 {
     };
     return score;
 }
+const PhraseRule = enum {
+    any,
+    required,
+    forbidden,
+
+    fn allows(rule: PhraseRule, label: usize, moras: []const Bytes) bool {
+        if ((rule == .required and label & 1 == 0) or (rule == .forbidden and label & 1 != 0)) return false;
+        const down = label >> 1;
+        if (down == 0) return true;
+        const mo = moras[down - 1];
+        return !eq(u8, mo, "っ") and !eq(u8, mo, "ー") and !eq(u8, mo, "ん");
+    }
+};
+
+const PhraseRules = struct {
+    prev: Bytes = "sil",
+    fn advance(rules: *PhraseRules, p: Bytes) PhraseRule {
+        if (eq(u8, p, "∅")) return .forbidden;
+        const prev = rules.prev;
+        rules.prev = p;
+        if (pause(prev)) return .required;
+        const first = jp.first(p);
+        const yoon = first == 'ー' or (first < 'ァ' and jp.small(first));
+        if (prev.len != 0 and yoon and !std.mem.endsWith(u8, prev, "ん")) return .forbidden;
+        return .any;
+    }
+};
+
 const State = struct {
     id: u8,
     score: f32,
@@ -228,23 +257,19 @@ pub fn predict(l: *const lat.Lattice, path: []*Node, index: *const Index) !void 
     const q = questionIndex(path, l.text.cats);
     var prev: []State = &.{};
     var prev_k: usize = 0;
-    var prev_pron: Bytes = "sil";
+    var rules = PhraseRules{};
     var winner: ?*State = null;
     for (units, 0..) |*unit, k| {
         const p = unit.part.pron;
-        if (eq(u8, p, "∅")) continue;
-        const required = pause(prev_pron);
-        const forbidden = !required and (jp.small(jp.first(p)) or jp.first(p) == 'ー') and !std.mem.endsWith(u8, prev_pron, "ん");
-        prev_pron = p;
-        if (pause(p)) continue;
+        const rule = rules.advance(p);
         var it = jp.Moras{ .rest = p };
-        var moras: [31]Bytes = undefined;
+        var moras: [max_moras]Bytes = undefined;
         while (it.next()) |mo| {
             if (unit.count < moras.len) moras[unit.count] = mo;
             unit.count += 1;
         }
         const m = unit.count;
-        if (m == 0 or p.len > 93) continue;
+        if (pause(p) or eq(u8, p, "∅") or p.len > 3 * max_moras or m == 0) continue;
         var f = Features{ .a = a };
         try f.collect(l, path, units, k, moras[0..m], q);
         const key = try a.alloc(u8, f.longest + 16);
@@ -253,10 +278,10 @@ pub fn predict(l: *const lat.Lattice, path: []*Node, index: *const Index) !void 
         const threshold = if (winner) |w| w.score - 20 else -std.math.inf(f32);
         winner = null;
         for (0..2 * (m + 1)) |label| {
-            const begin = label & 1 != 0;
-            if ((required or (prev.len == 0 and !forbidden)) and !begin or (forbidden and begin)) continue;
-            const d = label >> 1;
-            if (d > 0 and (eq(u8, moras[d - 1], "っ") or eq(u8, moras[d - 1], "ー") or eq(u8, moras[d - 1], "ん"))) continue;
+            if (!rule.allows(label, moras[0..m])) continue;
+            // Prefer a phrase start in the initial column, falling back to
+            // continuations only if phrase starts are forbidden.
+            if (prev.len == 0 and rule != .forbidden and label & 1 == 0) continue;
             const em = f.emission(index, key, @intCast(label), m);
             for (0..if (label == 0 and prev.len > 0) @as(usize, 2) else 1) |choice| {
                 const id: u8 = if (choice == 1) after else @intCast(label);
